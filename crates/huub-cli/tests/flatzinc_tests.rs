@@ -26,6 +26,79 @@ mod tests {
 	assert_core!(assume_static_false, FZN_UNSATISFIABLE, &["false"]);
 	assert_core!(assume_minimize_boundary, FZN_COMPLETE, &["a", "x < 2"]);
 
+	/// Guards the full-reification requirement of the `huub_facet` predicate:
+	/// it must not carry `::promise_ctx_monotone`, so that a `=`-defined
+	/// candidate such as `budget_heavy = price >= 1800` flattens to a full
+	/// reification (`int_lin_le_reif`, i.e. `b <-> C`) rather than a
+	/// half-reification (`int_lin_le_imp`, i.e. only `b -> C`). A half-reified
+	/// candidate would make the false-side facet probe (assuming `not b` to
+	/// force `not C`) unsound.
+	///
+	/// The fixture is the MiniZinc round-trip output of
+	/// `facet_laptop_config.mzn`; regenerating it after adding
+	/// `::promise_ctx_monotone` would switch `budget_heavy` to
+	/// `int_lin_le_imp` and trip this test.
+	#[test]
+	fn facet_candidates_are_fully_reified() {
+		let source = std::fs::read_to_string("./corpus/facet_laptop_config.fzn.json")
+			.expect("read facet corpus fixture");
+		let fzn: flatzinc_serde::FlatZinc =
+			serde_json::from_str(&source).expect("parse facet corpus fixture");
+		let ids: Vec<&str> = fzn.constraints.iter().map(|c| c.id.as_str()).collect();
+
+		assert_eq!(
+			ids.iter().filter(|id| **id == "huub_facet").count(),
+			1,
+			"expected exactly one huub_facet constraint; constraints: {ids:?}"
+		);
+		assert!(
+			ids.contains(&"int_lin_le_reif"),
+			"budget_heavy must be fully reified (int_lin_le_reif); constraints: {ids:?}"
+		);
+		assert!(
+			!ids.iter().any(|id| id.ends_with("_imp")),
+			"no facet candidate may be half-reified (*_imp); constraints: {ids:?}"
+		);
+	}
+
+	/// Lowering the worked-example fixture all the way to a solver threads the
+	/// seven declared candidates through `meta.facets`, in FlatZinc order and
+	/// labelled by their identifiers. This exercises the model-to-solver
+	/// mapping in `lower.rs` that the `huub`-crate unit tests (which stop at
+	/// `to_model`) do not reach, including the reified
+	/// `premium`/`budget_heavy` candidates.
+	#[test]
+	fn facet_candidates_lowered_to_solver() {
+		use huub::{
+			model::deserialize::flatzinc::{FznIdent, HuubFlatZinc},
+			solver::Solver,
+		};
+
+		let source = std::fs::read_to_string("./corpus/facet_laptop_config.fzn.json")
+			.expect("read facet corpus fixture");
+		let fzn: flatzinc_serde::FlatZinc<FznIdent> =
+			serde_json::from_str(&source).expect("parse facet corpus fixture");
+		let (_slv, meta): (Solver, _) = fzn.lower().to_solver().expect("lowering succeeds");
+
+		let labels: Vec<&str> = meta
+			.facets
+			.iter()
+			.map(|(label, _)| label.as_str())
+			.collect();
+		assert_eq!(
+			labels,
+			[
+				"gpu",
+				"battery",
+				"screen4k",
+				"ssd2tb",
+				"cellular",
+				"premium",
+				"budget_heavy",
+			]
+		);
+	}
+
 	assert_first_solution!(seq_search_1);
 	assert_first_solution!(seq_search_2);
 	assert_first_solution!(seq_search_3);

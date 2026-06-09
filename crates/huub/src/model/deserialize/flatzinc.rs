@@ -153,6 +153,8 @@ pub enum ConstraintIdent {
 	},
 	/// "huub_disjunctive_strict"
 	DisjuctiveStrict,
+	/// "huub_facet"
+	Facet,
 	/// "int_abs"
 	IntAbs,
 	/// "int_abs"
@@ -278,6 +280,18 @@ pub struct FlatZincModelMeta {
 	/// The list preserves the order in which the `huub_assume` constraints (and
 	/// elements within each constraint) appeared in the FlatZinc instance.
 	pub assumptions: Vec<(String, View<bool>)>,
+	/// Facet candidates collected from `huub_facet` constraints.
+	///
+	/// Each entry pairs a human-readable label (the FlatZinc identifier of the
+	/// variable, or the literal string `"true"`/`"false"` for static constants)
+	/// with the fully reified model-level Boolean view that the facet engine
+	/// should classify as a facet, forced, or undetermined.
+	///
+	/// The list preserves the order in which the `huub_facet` constraints (and
+	/// elements within each constraint) appeared in the FlatZinc instance, with
+	/// the union of all constraints de-duplicated by resolved view so that each
+	/// candidate is probed exactly once (the first label encountered wins).
+	pub facets: Vec<(String, View<bool>)>,
 }
 
 /// Metadata produced when building a solver from a FlatZinc instance.
@@ -296,6 +310,12 @@ pub struct FlatZincSolverMeta {
 	/// See [`FlatZincModelMeta::assumptions`] for the semantics of the label
 	/// associated with each view.
 	pub assumptions: Vec<(String, solver::View<bool>)>,
+	/// Facet candidates collected from `huub_facet` constraints, lowered to
+	/// solver-level Boolean views.
+	///
+	/// See [`FlatZincModelMeta::facets`] for the semantics of the label and the
+	/// de-duplication of the candidate set.
+	pub facets: Vec<(String, solver::View<bool>)>,
 }
 
 /// Statistical information about the extraction process that creates a
@@ -345,6 +365,10 @@ pub(crate) struct FznModelBuilder<'a> {
 	/// Boolean assumptions collected from `huub_assume` constraints, in the
 	/// order in which they were encountered in the FlatZinc instance.
 	assumptions: Vec<(String, View<bool>)>,
+	/// Facet candidates collected from `huub_facet` constraints, in the order
+	/// in which they were encountered in the FlatZinc instance. The candidate
+	/// set is de-duplicated by resolved view in [`FznModelBuilder::finalize`].
+	facets: Vec<(String, View<bool>)>,
 }
 
 /// Trait that extends [`FlatZinc`] with Huub-specific functionality.
@@ -479,6 +503,7 @@ impl ConstraintIdent {
 			Self::DiffnKInt { strict: false } => "huub_diffn_nonstrict_k_int",
 			Self::DiffnKInt { strict: true } => "huub_diffn_k_int",
 			Self::DisjuctiveStrict => "huub_disjunctive_strict",
+			Self::Facet => "huub_facet",
 			Self::IntAbs => "int_abs",
 			Self::IntDiv => "int_div",
 			Self::IntEq => "int_eq",
@@ -548,6 +573,7 @@ impl TryFrom<&str> for ConstraintIdent {
 			"huub_diffn_nonstrict_k_int" => Ok(Self::DiffnKInt { strict: false }),
 			"huub_diffn_nonstrict_int" => Ok(Self::DiffnInt { strict: false }),
 			"huub_disjunctive_strict" => Ok(Self::DisjuctiveStrict),
+			"huub_facet" => Ok(Self::Facet),
 			"huub_regular" => Ok(Self::Regular),
 			"huub_seq_precede_chain_int" => Ok(Self::SeqPrecedeChainInt),
 			"huub_table_int" => Ok(Self::TableInt),
@@ -1342,6 +1368,21 @@ impl<'a> FznModelBuilder<'a> {
 	pub(crate) fn finalize(mut self) -> Result<(Model, FlatZincModelMeta), FlatZincError> {
 		let branching = self.extract_branchings()?;
 		let goal = self.extract_goal()?;
+		// De-duplicate facet candidates by their resolved view so that views that
+		// alias to the same Boolean (a candidate listed twice, or two unified
+		// variables) are probed exactly once, keeping the first label encountered.
+		// Resolution happens here, after every constraint (and therefore every
+		// unification) has been processed, so a candidate unified by a constraint
+		// appearing after its `huub_facet` constraint still collapses correctly.
+		let mut seen = FxHashSet::default();
+		let facets = self
+			.facets
+			.into_iter()
+			.filter_map(|(label, view)| {
+				let view = view.resolve_alias(&self.prb).into_inner();
+				seen.insert(view).then_some((label, view))
+			})
+			.collect();
 		Ok((
 			self.prb,
 			FlatZincModelMeta {
@@ -1350,6 +1391,7 @@ impl<'a> FznModelBuilder<'a> {
 				branching,
 				goal,
 				assumptions: self.assumptions,
+				facets,
 			},
 		))
 	}
@@ -1434,6 +1476,7 @@ impl<'a> FznModelBuilder<'a> {
 			processed: vec![false; fzn.constraints.len()],
 			stats: FlatZincStatistics::default(),
 			assumptions: Vec::new(),
+			facets: Vec::new(),
 		}
 	}
 
@@ -1612,6 +1655,37 @@ impl<'a> FznModelBuilder<'a> {
 						};
 						let view = self.lit_bool(l)?;
 						self.assumptions.push((label, view));
+					}
+				}
+				ConstraintIdent::Facet => {
+					let [arr] = c.args.as_slice() else {
+						return num_args_err(1);
+					};
+					// Resolve every element to a model-level Boolean view, pairing
+					// each view with a human-readable label that the facet engine and
+					// CLI can print. For variables we use the FlatZinc identifier; for
+					// static constants we keep the textual `true`/`false` value.
+					//
+					// Unlike `huub_assume`, both `true` and `false` constants are
+					// retained rather than skipped: a constant candidate is a valid
+					// (if forced) facet candidate that the engine classifies as forced
+					// without probing, and dropping it silently would desynchronise the
+					// candidate list from the user-supplied array.
+					let arr = self.arg_array(arr)?;
+					self.facets.reserve(arr.len());
+					for l in arr {
+						let label = match l {
+							Literal::Variable(v) => v.name.clone(),
+							Literal::Bool(b) => b.to_string(),
+							l => {
+								return Err(FlatZincError::InvalidArgumentType {
+									expected: "bool",
+									found: format!("{:?}", l),
+								});
+							}
+						};
+						let view = self.lit_bool(l)?;
+						self.facets.push((label, view));
 					}
 				}
 				ConstraintIdent::Bool2Int => {
@@ -2471,9 +2545,90 @@ impl Display for KnownIdent {
 
 #[cfg(test)]
 mod tests {
-	use crate::model::deserialize::flatzinc::{
-		AnnotationIdent, ConstraintIdent, FznIdent, KnownIdent,
+	use std::sync::Arc;
+
+	use flatzinc_serde::{
+		Argument, Constraint, FlatZinc, Literal, Method, SolveObjective, Type, Variable,
 	};
+
+	use crate::model::{
+		deserialize::flatzinc::{
+			AnnotationIdent, ConstraintIdent, FlatZincError, FznIdent, HuubFlatZinc, KnownIdent,
+		},
+		view::{View, boolean::BoolView},
+	};
+
+	/// Build a Boolean decision variable with the given name.
+	fn bool_var(name: &str) -> Arc<Variable<FznIdent>> {
+		Arc::new(Variable {
+			name: name.to_owned(),
+			ty: Type::Bool,
+			ann: Vec::new(),
+			defined: false,
+			introduced: false,
+		})
+	}
+
+	/// Build a `bool_eq` constraint, used in tests to unify two Boolean
+	/// variables so their facet candidates collapse to a single resolved view.
+	fn bool_eq(a: &Arc<Variable<FznIdent>>, b: &Arc<Variable<FznIdent>>) -> Constraint<FznIdent> {
+		Constraint {
+			id: FznIdent::from("bool_eq"),
+			args: vec![
+				Argument::Literal(Literal::Variable(Arc::clone(a))),
+				Argument::Literal(Literal::Variable(Arc::clone(b))),
+			],
+			defines: None,
+			ann: Vec::new(),
+		}
+	}
+
+	/// Build a `huub_facet` constraint over the given array of literals.
+	fn facet_constraint(elements: Vec<Literal<FznIdent>>) -> Constraint<FznIdent> {
+		Constraint {
+			id: FznIdent::from("huub_facet"),
+			args: vec![Argument::Array(elements)],
+			defines: None,
+			ann: Vec::new(),
+		}
+	}
+
+	/// Assemble a satisfaction [`FlatZinc`] instance from the given variables
+	/// and constraints. Arrays and output are left empty, as the facet
+	/// front-end uses neither.
+	fn instance(
+		variables: Vec<Arc<Variable<FznIdent>>>,
+		constraints: Vec<Constraint<FznIdent>>,
+	) -> FlatZinc<FznIdent> {
+		FlatZinc {
+			variables,
+			arrays: Vec::new(),
+			constraints,
+			output: Vec::new(),
+			solve: SolveObjective {
+				method: Method::Satisfy,
+				ann: Vec::new(),
+			},
+			version: "1.0".to_owned(),
+		}
+	}
+
+	/// Lower a FlatZinc instance and return the facet candidates collected into
+	/// [`FlatZincModelMeta::facets`], so the front-end plumbing of `huub_facet`
+	/// can be inspected directly.
+	fn lower_facets(fzn: &FlatZinc<FznIdent>) -> Result<Vec<(String, View<bool>)>, FlatZincError> {
+		fzn.lower().to_model().map(|(_, meta)| meta.facets)
+	}
+
+	/// Extract just the labels of the facet candidates collected from `fzn`,
+	/// preserving order.
+	fn facet_labels(fzn: &FlatZinc<FznIdent>) -> Vec<String> {
+		lower_facets(fzn)
+			.expect("lowering succeeds")
+			.into_iter()
+			.map(|(label, _)| label)
+			.collect()
+	}
 
 	#[test]
 	fn annotation_ident_display_roundtrips() {
@@ -2529,6 +2684,112 @@ mod tests {
 			Ok(ConstraintIdent::IntDiv)
 		);
 		assert_eq!(ConstraintIdent::try_from("unknown_constraint"), Err(()));
+	}
+
+	#[test]
+	fn constraint_ident_facet_roundtrips() {
+		assert_eq!(ConstraintIdent::Facet.to_string(), "huub_facet");
+		assert_eq!(
+			ConstraintIdent::try_from("huub_facet"),
+			Ok(ConstraintIdent::Facet)
+		);
+	}
+
+	#[test]
+	fn facet_handler_collects_labels_in_order() {
+		// The candidate list preserves the FlatZinc order of the array elements,
+		// labelling each variable with its identifier.
+		let (gpu, battery, screen4k) = (bool_var("gpu"), bool_var("battery"), bool_var("screen4k"));
+		let fzn = instance(
+			vec![
+				Arc::clone(&gpu),
+				Arc::clone(&battery),
+				Arc::clone(&screen4k),
+			],
+			vec![facet_constraint(vec![
+				Literal::Variable(screen4k),
+				Literal::Variable(gpu),
+				Literal::Variable(battery),
+			])],
+		);
+		assert_eq!(facet_labels(&fzn), ["screen4k", "gpu", "battery"]);
+	}
+
+	#[test]
+	fn facet_union_dedups_repeated_view() {
+		// Multiple `huub_facet` constraints take the union of their candidates in
+		// FlatZinc order, and a view listed more than once collapses to a single
+		// candidate that keeps the first label encountered.
+		let (a, b, c) = (bool_var("a"), bool_var("b"), bool_var("c"));
+		let fzn = instance(
+			vec![Arc::clone(&a), Arc::clone(&b), Arc::clone(&c)],
+			vec![
+				facet_constraint(vec![
+					Literal::Variable(Arc::clone(&a)),
+					Literal::Variable(Arc::clone(&b)),
+				]),
+				facet_constraint(vec![Literal::Variable(b), Literal::Variable(c)]),
+			],
+		);
+		assert_eq!(facet_labels(&fzn), ["a", "b", "c"]);
+	}
+
+	#[test]
+	fn facet_dedups_unified_variables() {
+		// Two distinct variables unified by `bool_eq` resolve to the same view, so
+		// the candidate list collapses them to one entry (keeping the first label).
+		let (a, b, c) = (bool_var("a"), bool_var("b"), bool_var("c"));
+		let fzn = instance(
+			vec![Arc::clone(&a), Arc::clone(&b), Arc::clone(&c)],
+			vec![
+				bool_eq(&a, &b),
+				facet_constraint(vec![
+					Literal::Variable(a),
+					Literal::Variable(b),
+					Literal::Variable(c),
+				]),
+			],
+		);
+		assert_eq!(facet_labels(&fzn), ["a", "c"]);
+	}
+
+	#[test]
+	fn facet_retains_constant_candidates() {
+		// Unlike `huub_assume`, both `true` and `false` constants are retained as
+		// candidates (the facet engine classifies them as forced without probing),
+		// labelled with their textual value and backed by a constant view.
+		let a = bool_var("a");
+		let fzn = instance(
+			vec![Arc::clone(&a)],
+			vec![facet_constraint(vec![
+				Literal::Variable(a),
+				Literal::Bool(true),
+				Literal::Bool(false),
+			])],
+		);
+		let facets = lower_facets(&fzn).expect("lowering succeeds");
+		let labels: Vec<_> = facets.iter().map(|(label, _)| label.as_str()).collect();
+		assert_eq!(labels, ["a", "true", "false"]);
+		assert_eq!(facets[1].1, View(BoolView::Const(true)));
+		assert_eq!(facets[2].1, View(BoolView::Const(false)));
+	}
+
+	#[test]
+	fn facet_rejects_non_bool_argument() {
+		// A non-Boolean array element is a clean `InvalidArgumentType` rather than a
+		// panic or a silently dropped candidate.
+		let fzn = instance(Vec::new(), vec![facet_constraint(vec![Literal::Int(3)])]);
+		let err = lower_facets(&fzn).expect_err("non-bool candidate is rejected");
+		assert!(
+			matches!(
+				err,
+				FlatZincError::InvalidArgumentType {
+					expected: "bool",
+					..
+				}
+			),
+			"unexpected error: {err:?}"
+		);
 	}
 
 	#[test]
