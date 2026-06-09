@@ -311,7 +311,7 @@ fn finalize(modes: &[Mode], track: &[Tracking]) -> FacetReport {
 
 #[cfg(test)]
 mod tests {
-	use pindakaas::propositional_logic::Formula;
+	use pindakaas::constraint::propositional_logic::Formula;
 
 	use crate::{
 		facet::{Candidate, Class, FacetReport, compute_facets, recompute_facets},

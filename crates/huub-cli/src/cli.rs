@@ -16,7 +16,7 @@ use std::{
 };
 
 use clap::{
-	ArgAction, Args, ColorChoice, Parser, ValueEnum,
+	ArgAction, Args, ColorChoice, Parser, Subcommand, ValueEnum,
 	builder::{BoolishValueParser, StyledStr, styling::Styles},
 };
 
@@ -123,11 +123,23 @@ pub(crate) struct CadicalOptions {
 	disable_help_flag = true,
 	disable_version_flag = true,
 	disable_help_subcommand = true,
+	// Treat the default single-shot solve mode and the subcommands as mutually
+	// exclusive: when a subcommand (e.g. `facet`) is given, the solve mode's
+	// positional `FILE` and flags are neither required nor accepted.
+	subcommand_negates_reqs = true,
+	args_conflicts_with_subcommands = true,
 )]
 pub struct Cli<'a> {
+	/// Subcommand to run instead of the default single-shot solve mode.
+	#[command(subcommand)]
+	pub(crate) command: Option<Command>,
 	/// Path to the FlatZinc JSON input file.
-	#[arg(value_name = "FILE")]
-	pub(crate) path: PathBuf,
+	///
+	/// Optional at the parser level so that a subcommand (which carries its own
+	/// path) can be given instead; the single-shot solve mode requires it and
+	/// reports a clear error when it is absent.
+	#[arg(value_name = "FILE", required = false)]
+	pub(crate) path: Option<PathBuf>,
 	/// Output all (satisfiable) solutions.
 	#[arg(short = 'a', long, help_heading = CLI_SECTION_FLATZINC_STD)]
 	pub(crate) all_solutions: bool,
@@ -264,6 +276,52 @@ pub(crate) enum CliSearchTrigger {
 	Restarts,
 }
 
+/// Subcommands that select an alternative mode to the default single-shot
+/// solve.
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+	/// Interactively explore the model's facets.
+	///
+	/// A facet is a brave, non-cautious consequence: a Boolean condition that
+	/// is true in some solution and false in some other. Candidates are
+	/// declared in the model with the `huub_facet` predicate.
+	Facet(FacetArgs),
+}
+
+/// Arguments for the `facet` subcommand.
+#[derive(Args, Debug)]
+pub(crate) struct FacetArgs {
+	/// Path to the FlatZinc JSON input file.
+	#[arg(value_name = "FILE")]
+	pub(crate) path: PathBuf,
+	/// Compute the facets once, print them, and exit instead of starting the
+	/// interactive prompt.
+	#[arg(short = 'l', long)]
+	pub(crate) list: bool,
+	/// Assert a candidate before exploring (repeatable): `LABEL` or
+	/// `LABEL=true` asserts the candidate true, `LABEL=false` asserts it
+	/// false.
+	///
+	/// Each asserted candidate must be a facet at the point it is applied.
+	#[arg(long = "assert", value_name = "LABEL[=bool]")]
+	pub(crate) assertions: Vec<String>,
+	/// Abandon a facet computation after the given time limit, reporting any
+	/// candidates left undecided rather than guessing.
+	#[arg(
+		short = 't',
+		long,
+		value_parser = parse_time_limit,
+		value_name = "duration"
+	)]
+	pub(crate) time_limit: Option<Duration>,
+	/// Maximum domain size for eagerly creating order literals.
+	#[arg(long, default_value_t = DEFAULT_INT_EAGER_LIMIT)]
+	pub(crate) int_eager_limit: usize,
+	/// CaDiCaL-specific solver options.
+	#[command(flatten)]
+	pub(crate) cadical: CadicalOptions,
+}
+
 /// Build the styled examples block shown after the generated help output.
 fn cli_examples() -> StyledStr {
 	let styles = Styles::default();
@@ -303,6 +361,7 @@ impl<'a> Cli<'a> {
 	/// Set the writer that is used for the standard (solution) output.
 	pub fn with_stdout<'new, W: io::Write + 'new>(self, stdout: W) -> Cli<'new> {
 		Cli {
+			command: self.command,
 			help: self.help,
 			version: self.version,
 			path: self.path,
@@ -358,6 +417,7 @@ impl Cli<'static> {
 impl Debug for Cli<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Cli")
+			.field("command", &self.command)
 			.field("path", &self.path)
 			.field("all_solutions", &self.all_solutions)
 			.field("all_optimal", &self.all_optimal)
@@ -386,7 +446,7 @@ mod tests {
 
 	use clap::ColorChoice;
 
-	use crate::cli::{Cli, CliReduceType};
+	use crate::cli::{Cli, CliReduceType, Command};
 
 	#[test]
 	fn bool_args() {
@@ -460,13 +520,45 @@ mod tests {
 	}
 
 	#[test]
+	fn facet_subcommand_parses() {
+		let cli = Cli::try_parse_from([
+			"huub",
+			"facet",
+			"--list",
+			"--assert",
+			"gpu=true",
+			"--assert",
+			"premium",
+			"model.fzn.json",
+		])
+		.unwrap();
+		assert!(cli.path.is_none());
+		let Some(Command::Facet(args)) = &cli.command else {
+			panic!("expected the facet subcommand");
+		};
+		assert!(args.list);
+		assert_eq!(args.path, PathBuf::from("model.fzn.json"));
+		assert_eq!(
+			args.assertions,
+			vec!["gpu=true".to_owned(), "premium".to_owned()]
+		);
+	}
+
+	#[test]
+	fn solve_mode_has_no_subcommand() {
+		let cli = Cli::try_parse_from(["huub", "model.fzn.json"]).unwrap();
+		assert!(cli.command.is_none());
+		assert_eq!(cli.path, Some(PathBuf::from("model.fzn.json")));
+	}
+
+	#[test]
 	fn minizinc_all_optimal_alias() {
 		let cli = Cli::try_parse_from(["huub", "-a-o", "instance.fzn.json"]).unwrap();
 		assert!(cli.all_optimal);
 		assert!(!cli.all_solutions);
 
 		let cli = Cli::try_parse_from(["huub", "--", "-a-o"]).unwrap();
-		assert_eq!(cli.path, PathBuf::from("-a-o"));
+		assert_eq!(cli.path, Some(PathBuf::from("-a-o")));
 		assert!(!cli.all_optimal);
 		assert!(!cli.all_solutions);
 	}

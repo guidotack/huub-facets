@@ -105,6 +105,53 @@ mod tests {
 		);
 	}
 
+	/// Run `huub facet --list [extra...] <laptop fixture>` and capture stdout.
+	fn facet_list_output(extra: &[&str]) -> String {
+		use std::ffi::OsString;
+
+		let mut args: Vec<OsString> = vec!["huub".into(), "facet".into(), "--list".into()];
+		args.extend(extra.iter().map(|&s| OsString::from(s)));
+		args.push("./corpus/facet_laptop_config.fzn.json".into());
+		let cli = huub_cli::Cli::try_parse_from(args).expect("parse facet arguments");
+		let mut out = Vec::new();
+		let mut cli = cli.with_stdout(&mut out);
+		cli.run().expect("facet subcommand failed");
+		drop(cli);
+		String::from_utf8(out).expect("solver produced non-UTF-8 output")
+	}
+
+	/// Under the empty stack the worked example reports all seven candidates as
+	/// facets, in declaration order.
+	#[test]
+	fn facet_list_reports_every_candidate() {
+		let out = facet_list_output(&[]);
+		assert!(
+			out.contains(
+				"%%%mzn-facets: [gpu, battery, screen4k, ssd2tb, cellular, premium, budget_heavy]"
+			),
+			"{out}"
+		);
+	}
+
+	/// Asserting the 4K screen forces the entire configuration, so no facets
+	/// remain (the maximum-weight choice from the design's worked example).
+	#[test]
+	fn facet_assert_high_weight_collapses_all() {
+		let out = facet_list_output(&["--assert", "screen4k=true"]);
+		assert!(out.contains("%%%mzn-facets: []"), "{out}");
+	}
+
+	/// Asserting the 2 TB SSD only rules out the 4K screen and the premium
+	/// bundle; the remaining four candidates stay facets.
+	#[test]
+	fn facet_assert_low_weight_keeps_some() {
+		let out = facet_list_output(&["--assert", "ssd2tb=true"]);
+		assert!(
+			out.contains("%%%mzn-facets: [gpu, battery, cellular, budget_heavy]"),
+			"{out}"
+		);
+	}
+
 	assert_first_solution!(seq_search_1);
 	assert_first_solution!(seq_search_2);
 	assert_first_solution!(seq_search_3);
