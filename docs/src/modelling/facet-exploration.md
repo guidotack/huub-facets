@@ -285,6 +285,11 @@ for &i in &report.facets {
 }
 ```
 
+For the first, full classification of a large candidate set, [`compute_facets_bundled`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets_bundled.html) is a faster, result-identical alternative to `compute_facets`.
+It assumes the *unseen* polarity of many candidates at once: a satisfiable bundle confirms them all as facets in a single probe, while an unsatisfiable one is split on the solver's failed-assumption core to localize the few forced candidates.
+It reaches exactly the same report — only the number of probes differs — so it is purely an accelerator, and the `facet` subcommand uses it for the initial listing.
+It pays off when facets dominate the candidate set; the incremental step below stays per-candidate, because the small, often-collapsing facet sets it works on favour individual probes.
+
 After asserting a facet, [`recompute_facets`](https://docs.rs/huub/latest/huub/facet/fn.recompute_facets.html) reuses the previous report and, by monotonicity, only re-examines the candidates that were facets before — far fewer probes than a full recomputation.
 
 The weights are exposed as [`weigh_facets`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facets.html), which takes a report and returns a [`Weight`](https://docs.rs/huub/latest/huub/facet/enum.Weight.html) for each of its facets, and [`weigh_facet`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facet.html) for weighing a single facet of interest.

@@ -15,7 +15,9 @@ use std::{
 };
 
 use huub::{
-	facet::{Candidate, FacetReport, Weight, compute_facets, recompute_facets, weigh_facet},
+	facet::{
+		Candidate, FacetReport, Weight, compute_facets_bundled, recompute_facets, weigh_facet,
+	},
 	lower::Lowerer,
 	solver::{Solver, TerminationSignal, View},
 };
@@ -111,7 +113,11 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 impl FacetSession {
 	/// Build a session and compute the facets under the empty assumption stack.
 	fn new(mut solver: Solver, candidates: Vec<Candidate>) -> Self {
-		let report = compute_facets(&mut solver, &candidates, &[]);
+		// The initial classification is the largest one — the full candidate set,
+		// where facets typically dominate — so it uses bundled probing. Every
+		// later step goes through `recompute_facets` over a small, often collapsing
+		// facet set, where per-candidate probing is the better fit.
+		let report = compute_facets_bundled(&mut solver, &candidates, &[]);
 		Self {
 			solver,
 			candidates,
