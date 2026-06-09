@@ -64,6 +64,7 @@ pub mod actions;
 #[cfg(doctest)]
 mod book;
 pub mod constraints;
+pub mod facet;
 pub mod helpers;
 pub mod lower;
 pub mod model;
