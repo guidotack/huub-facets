@@ -22,6 +22,7 @@ macro_rules! outputln {
 }
 
 mod cli;
+mod facet;
 mod trace;
 
 use std::{
@@ -29,6 +30,7 @@ use std::{
 	fmt::{self, Debug, Display},
 	io,
 	num::NonZeroI32,
+	path::Path,
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
@@ -41,7 +43,7 @@ use huub::{
 	lower::LoweringError,
 	model::deserialize::{
 		Goal,
-		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
+		flatzinc::{FlatZincError, FlatZincSolverMeta, FznIdent, HuubFlatZinc},
 	},
 	solver::{
 		AnyView, AssumptionChecker, SearchStrategy, Solution, Solver, Status, SwitchTrigger,
@@ -54,7 +56,7 @@ use tracing::{subscriber::set_default, warn};
 
 pub use crate::cli::Cli;
 use crate::{
-	cli::{CliSearchStrategy, CliSearchTrigger},
+	cli::{CadicalOptions, CliSearchStrategy, CliSearchTrigger, Command},
 	trace::{LitName, VarRef},
 };
 
@@ -72,6 +74,70 @@ const FZN_UNSATISFIABLE: &str = "=====UNSATISFIABLE=====";
 /// Use [`MiMalloc`] as the global allocator.
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+/// The result of loading a FlatZinc instance and lowering it to a solver.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a transient return value matched immediately by the caller; boxing the common `Lowered` variant would only add an allocation"
+)]
+enum LoweredInstance {
+	/// The instance lowered to a solver, paired with its source and metadata.
+	Lowered {
+		/// The parsed FlatZinc instance.
+		fzn: FlatZinc<FznIdent>,
+		/// The solver built from the instance.
+		solver: Solver,
+		/// The metadata produced while lowering the instance.
+		meta: FlatZincSolverMeta,
+	},
+	/// The instance was proven unsatisfiable while lowering.
+	Infeasible,
+}
+
+/// Open the FlatZinc JSON file at `path`, parse it, and lower it to a solver
+/// using the given lowering configuration.
+///
+/// This is shared by the single-shot solve mode and the `facet` subcommand. A
+/// model proven unsatisfiable during lowering is reported as
+/// [`LoweredInstance::Infeasible`] rather than an error, so each caller can
+/// render that outcome in its own format.
+fn load_and_lower(
+	path: &Path,
+	int_eager_limit: usize,
+	restart: bool,
+	cadical: &CadicalOptions,
+) -> Result<LoweredInstance, String> {
+	let rdr = io::BufReader::new(
+		std::fs::File::open(path)
+			.map_err(|_| format!("Unable to open file “{}”", path.display()))?,
+	);
+	let fzn: FlatZinc<FznIdent> = serde_json::from_reader(rdr)
+		.map_err(|_| format!("Unable to parse file “{}” as FlatZinc JSON", path.display()))?;
+
+	match fzn
+		.lower()
+		.int_eager_limit(int_eager_limit)
+		.preprocessing(cadical.preprocessing)
+		.conditioning(cadical.conditioning)
+		.inprocessing(cadical.inprocessing)
+		.probing(cadical.probing)
+		.reason_eager(cadical.reason_eager)
+		.reduce_interval(cadical.reduce_interval)
+		.reduce_type(cadical.reduce_type.into())
+		.restart(restart)
+		.subsumption(cadical.subsumption)
+		.variable_elimination(cadical.variable_elimination)
+		.vivification(cadical.vivification)
+		.preprocessing_light(cadical.preprocessing_light)
+		.to_solver()
+	{
+		Err(FlatZincError::ReformulationError(
+			LoweringError::Simplification(_) | LoweringError::Lowering(_),
+		)) => Ok(LoweredInstance::Infeasible),
+		Err(err) => Err(err.to_string()),
+		Ok((solver, meta)) => Ok(LoweredInstance::Lowered { fzn, solver, meta }),
+	}
+}
 
 /// Solution struct to display the results of the solver
 struct SolutionWrap<'a> {
@@ -109,45 +175,33 @@ impl<'a> Cli<'a> {
 		);
 		let _guard = set_default(subscriber);
 
+		// Dispatch to a subcommand if one was given; otherwise fall through to
+		// the default single-shot solve mode below. The inner match stays
+		// exhaustive so a future subcommand cannot be silently ignored here.
+		if let Some(command) = self.command.take() {
+			return match command {
+				Command::Facet(args) => facet::run(&args, &mut self.stdout),
+			};
+		}
+
 		let start = Instant::now();
 		let deadline = self.time_limit.map(|t| start + t);
 
-		let rdr = io::BufReader::new(
-			std::fs::File::open(&self.path)
-				.map_err(|_| format!("Unable to open file “{}”", self.path.display()))?,
-		);
-		let fzn: FlatZinc<_> = serde_json::from_reader(rdr).map_err(|_| {
-			format!(
-				"Unable to parse file “{}” as FlatZinc JSON",
-				self.path.display()
-			)
-		})?;
-
-		let (mut slv, meta): (Solver, _) = match fzn
-			.lower()
-			.int_eager_limit(self.int_eager_limit)
-			.preprocessing(self.cadical.preprocessing)
-			.conditioning(self.cadical.conditioning)
-			.inprocessing(self.cadical.inprocessing)
-			.probing(self.cadical.probing)
-			.reason_eager(self.cadical.reason_eager)
-			.reduce_interval(self.cadical.reduce_interval)
-			.reduce_type(self.cadical.reduce_type.into())
-			.restart(self.free_search || self.restart)
-			.subsumption(self.cadical.subsumption)
-			.variable_elimination(self.cadical.variable_elimination)
-			.vivification(self.cadical.vivification)
-			.preprocessing_light(self.cadical.preprocessing_light)
-			.to_solver()
-		{
-			Err(FlatZincError::ReformulationError(
-				LoweringError::Simplification(_) | LoweringError::Lowering(_),
-			)) => {
+		let path = self
+			.path
+			.as_deref()
+			.ok_or_else(|| "no input FlatZinc file was provided".to_owned())?;
+		let (fzn, mut slv, meta) = match load_and_lower(
+			path,
+			self.int_eager_limit,
+			self.free_search || self.restart,
+			&self.cadical,
+		)? {
+			LoweredInstance::Infeasible => {
 				outputln!(self.stdout, "{}", FZN_UNSATISFIABLE);
 				return Ok(());
 			}
-			Err(err) => return Err(err.to_string()),
-			Ok(x) => x,
+			LoweredInstance::Lowered { fzn, solver, meta } => (fzn, solver, meta),
 		};
 
 		if self.statistics {
