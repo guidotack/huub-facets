@@ -14,6 +14,7 @@
 - [Decision Variables](./modelling/decision-variables.md)
 - [Constraints](./modelling/constraints.md)
 - [Search and Branching](./modelling/search-branching.md)
+- [Facet exploration](./modelling/facet-exploration.md)
 
 # Case Studies
 
