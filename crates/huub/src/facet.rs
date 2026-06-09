@@ -42,6 +42,24 @@
 //! grows: `facets(A ∪ {f}) ⊆ facets(A)`. After asserting a facet `f`, only the
 //! previous facet set can still contain facets, so [`recompute_facets`]
 //! re-examines a strictly smaller candidate set than [`compute_facets`].
+//!
+//! # Bundled probing
+//!
+//! Resolving the one-sided candidates one probe at a time is not the only
+//! option. [`compute_facets_bundled`] instead assumes the *unseen* polarity of
+//! many candidates at once: if that bundle is satisfiable, the witness flips
+//! every candidate in it, confirming them all as facets in a single probe; if
+//! it is unsatisfiable, the solver's failed-assumption core points at the
+//! candidates responsible, and the engine splits on it to localize the forced
+//! ones. The classification it produces is identical to [`compute_facets`] —
+//! satisfiability does not depend on how the question is asked — so bundling is
+//! purely an accelerator: it tends to use far fewer probes when facets dominate
+//! the candidate set, at the cost of extra probes when many candidates are
+//! forced and the bundle has to be split apart. The core is only ever used to
+//! *guide* the split, never to decide a class: every forced verdict rests on a
+//! probe that proved the unseen polarity unreachable, so a non-minimal core
+//! (which CaDiCaL does not promise to avoid) can only cost probes, never
+//! correctness.
 
 use crate::solver::{BoolView, Solver, Status, Valuation, View};
 
@@ -104,10 +122,27 @@ enum Mode {
 enum Probe {
 	/// Satisfiable; carries the value every candidate took in the witness.
 	Sat(Vec<bool>),
-	/// Proven unsatisfiable under the probed assumptions.
-	Unsat,
+	/// Proven unsatisfiable under the probed assumptions; carries, for each
+	/// test literal in the order they were probed, whether the solver used it
+	/// to derive the conflict (its failed-assumption core). Empty for the
+	/// feasibility probe, which tests no literals.
+	Unsat(Vec<bool>),
 	/// Interrupted before a result was reached.
 	Unknown,
+}
+
+/// How the one-sided candidates are resolved into facet-or-forced verdicts.
+#[derive(Clone, Copy)]
+enum Strategy {
+	/// Probe each one-sided candidate's unseen polarity on its own: one probe
+	/// per candidate that a witness has not already settled.
+	PerCandidate,
+	/// Probe the unseen polarity of many candidates at once, confirming a whole
+	/// satisfiable bundle as facets in a single probe and using the
+	/// unsatisfiable core to localize the forced ones. Result-identical to
+	/// [`Strategy::PerCandidate`]; see the module documentation for the
+	/// trade-off.
+	Bundled,
 }
 
 /// Per-candidate bookkeeping during a classification pass.
@@ -143,6 +178,30 @@ pub enum Weight {
 	/// how many facets the assertion removes is not known. Surfaced honestly
 	/// rather than guessed, mirroring [`Class::Undetermined`].
 	Unknown,
+}
+
+/// A single classification pass over a candidate list under a fixed base.
+///
+/// The classifier owns the per-candidate [`Tracking`] and threads the solver,
+/// candidates, base, and per-candidate [`Mode`]s through the shared probing,
+/// harvesting, and resolution steps that back [`compute_facets`],
+/// [`compute_facets_bundled`], and [`recompute_facets`]. It also counts the
+/// oracle probes it performs, which is what lets the tests confirm that
+/// bundling resolves a facet-heavy candidate set in fewer probes than
+/// per-candidate probing.
+struct Classifier<'a> {
+	/// The solver every probe runs against, reused incrementally.
+	slv: &'a mut Solver,
+	/// The candidates being classified, indexed by position.
+	candidates: &'a [Candidate],
+	/// The base assumptions held for every probe (the asserted facets).
+	base: &'a [View<bool>],
+	/// How each candidate is handled: actively probed or carried over.
+	modes: &'a [Mode],
+	/// Per-candidate bookkeeping, mutated as witnesses and cores arrive.
+	track: Vec<Tracking>,
+	/// The number of oracle probes performed so far.
+	probes: usize,
 }
 
 impl Tracking {
@@ -197,7 +256,59 @@ pub fn compute_facets(
 	candidates: &[Candidate],
 	base: &[View<bool>],
 ) -> FacetReport {
-	classify(slv, candidates, base, &vec![Mode::Probe; candidates.len()])
+	let modes = vec![Mode::Probe; candidates.len()];
+	Classifier::new(slv, candidates, base, &modes).run(Strategy::PerCandidate)
+}
+
+/// Classify `candidates` under the base assumptions `base` like
+/// [`compute_facets`], but resolve the candidates with bundled probing: assume
+/// the unseen polarity of many candidates at once, confirm a satisfiable bundle
+/// as facets in a single probe, and split on the unsatisfiable core to localize
+/// the forced ones (see the module documentation).
+///
+/// The returned [`FacetReport`] is identical to [`compute_facets`]'s whenever
+/// every probe runs to completion; bundling only changes how many probes that
+/// takes. It is the better choice for the first, full classification of a large
+/// candidate set, where facets typically dominate and a single satisfiable
+/// bundle settles many at once. It is *not* a good fit for the incremental step
+/// after an assertion: [`recompute_facets`] re-examines a small, often
+/// collapsing facet set, where bundling would tend to probe more, not less, so
+/// that path stays per-candidate.
+///
+/// ```
+/// # extern crate huub;
+/// # use huub::{
+/// # 	facet::{compute_facets, compute_facets_bundled, Candidate},
+/// # 	model::Model,
+/// # 	solver::Solver,
+/// # };
+/// # let mut model = Model::default();
+/// # let gpu = model.new_bool_decision();
+/// # let battery = model.new_bool_decision();
+/// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+/// let candidates = vec![
+/// 	Candidate {
+/// 		label: "gpu".to_owned(),
+/// 		view: map.get(&mut solver, gpu),
+/// 	},
+/// 	Candidate {
+/// 		label: "battery".to_owned(),
+/// 		view: map.get(&mut solver, battery),
+/// 	},
+/// ];
+///
+/// // Bundled probing reaches the same classification as the per-candidate path.
+/// let bundled = compute_facets_bundled(&mut solver, &candidates, &[]);
+/// let per_candidate = compute_facets(&mut solver, &candidates, &[]);
+/// assert_eq!(bundled, per_candidate);
+/// ```
+pub fn compute_facets_bundled(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+) -> FacetReport {
+	let modes = vec![Mode::Probe; candidates.len()];
+	Classifier::new(slv, candidates, base, &modes).run(Strategy::Bundled)
 }
 
 /// Recompute the facets after asserting a facet, reusing a cached `parent`
@@ -229,7 +340,7 @@ pub fn recompute_facets(
 	for &i in &parent.facets {
 		modes[i] = Mode::Probe;
 	}
-	classify(slv, candidates, base, &modes)
+	Classifier::new(slv, candidates, base, &modes).run(Strategy::PerCandidate)
 }
 
 /// Weigh every facet in `report`: for each facet `f`, compute how many facets
@@ -383,126 +494,260 @@ fn weight_of(parent: &FacetReport, child: &FacetReport) -> Weight {
 	Weight::Exact(removed)
 }
 
-/// Run one probe and, on success, harvest the value of every candidate from the
-/// witness. The witness [`Solution`](crate::solver::Solution) is only valid
-/// inside the callback, so the values are collected in place.
-fn probe(
-	slv: &mut Solver,
-	base: &[View<bool>],
-	test: Option<View<bool>>,
-	candidates: &[Candidate],
-) -> Probe {
-	let mut witness = None;
-	let status = slv.solve_assuming(
-		base.iter().copied().chain(test),
-		|sol| witness = Some(candidates.iter().map(|c| c.view.val(sol)).collect()),
-		|_| {},
-	);
-	match status {
-		Status::Satisfied => {
-			Probe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
-		}
-		Status::Unsatisfiable => Probe::Unsat,
-		// `solve_assuming` only ever yields the three states above, but folding
-		// `Complete` into `Unknown` keeps the match total and conservative.
-		Status::Unknown | Status::Complete => Probe::Unknown,
-	}
-}
-
-/// The shared classification pass behind [`compute_facets`] and
-/// [`recompute_facets`].
-fn classify(
-	slv: &mut Solver,
-	candidates: &[Candidate],
-	base: &[View<bool>],
-	modes: &[Mode],
-) -> FacetReport {
-	let n = candidates.len();
-	let mut track = vec![Tracking::default(); n];
-
-	// Constant candidates are forced without probing.
-	for i in 0..n {
-		if matches!(modes[i], Mode::Probe)
-			&& let BoolView::Const(b) = candidates[i].view.0
-		{
-			track[i].forced = Some(b);
+impl<'a> Classifier<'a> {
+	/// Build a classifier over `candidates` under `base`, with default
+	/// bookkeeping for every candidate and no probes performed yet.
+	fn new(
+		slv: &'a mut Solver,
+		candidates: &'a [Candidate],
+		base: &'a [View<bool>],
+		modes: &'a [Mode],
+	) -> Self {
+		Self {
+			slv,
+			candidates,
+			base,
+			modes,
+			track: vec![Tracking::default(); candidates.len()],
+			probes: 0,
 		}
 	}
 
-	// Feasibility and the initial harvest.
-	match probe(slv, base, None, candidates) {
-		Probe::Unsat => {
-			return FacetReport {
-				feasible: false,
-				classes: Vec::new(),
-				facets: Vec::new(),
-			};
-		}
-		// No witness to harvest: every actively probed, non-constant candidate
-		// stays undetermined.
-		Probe::Unknown => return finalize(modes, &track),
-		Probe::Sat(values) => harvest(&mut track, modes, &values),
+	/// Whether candidate `i` still needs an unseen-polarity probe: it is
+	/// actively probed, not yet forced, not given up on, and witnessed in
+	/// exactly one polarity so far.
+	fn needs_probe(&self, i: usize) -> bool {
+		matches!(self.modes[i], Mode::Probe)
+			&& self.track[i].forced.is_none()
+			&& !self.track[i].gave_up
+			&& (self.track[i].seen_true ^ self.track[i].seen_false)
 	}
 
-	// Resolve candidates witnessed in only one polarity so far by probing the
-	// unseen polarity; each satisfiable probe also harvests the others.
-	while let Some(i) = (0..n).find(|&i| {
-		matches!(modes[i], Mode::Probe)
-			&& track[i].forced.is_none()
-			&& !track[i].gave_up
-			&& (track[i].seen_true ^ track[i].seen_false)
-	}) {
-		let unseen_true = !track[i].seen_true;
-		let test = if unseen_true {
-			candidates[i].view
+	/// The literal that, if satisfiable, would witness the polarity candidate
+	/// `i` has not been seen in yet. `i` must be witnessed in exactly one
+	/// polarity.
+	fn unseen_lit(&self, i: usize) -> View<bool> {
+		if !self.track[i].seen_true {
+			self.candidates[i].view
 		} else {
-			!candidates[i].view
-		};
-		match probe(slv, base, Some(test), candidates) {
-			Probe::Sat(values) => harvest(&mut track, modes, &values),
-			// The unseen polarity is unreachable, so the candidate is forced to
-			// the polarity already seen.
-			Probe::Unsat => track[i].forced = Some(!unseen_true),
-			Probe::Unknown => track[i].gave_up = true,
+			!self.candidates[i].view
 		}
 	}
 
-	finalize(modes, &track)
-}
+	/// Force candidate `i` to the single polarity it has been witnessed in,
+	/// because a probe proved its unseen polarity unreachable under the base.
+	fn force_to_seen(&mut self, i: usize) {
+		self.track[i].forced = Some(self.track[i].seen_true);
+	}
 
-/// Record the witnessed value of every actively probed, not-yet-forced
-/// candidate.
-fn harvest(track: &mut [Tracking], modes: &[Mode], values: &[bool]) {
-	for (i, &value) in values.iter().enumerate() {
-		if matches!(modes[i], Mode::Probe) && track[i].forced.is_none() {
-			if value {
-				track[i].seen_true = true;
-			} else {
-				track[i].seen_false = true;
+	/// Run one probe over `base` plus the given `tests`, counting it and
+	/// reading the result in place. On success the witnessed value of every
+	/// candidate is returned; on unsatisfiability the per-test
+	/// failed-assumption core (aligned with `tests`) is returned. The witness
+	/// and core are only valid inside the callbacks, so both are collected
+	/// there.
+	fn probe(&mut self, tests: &[View<bool>]) -> Probe {
+		self.probes += 1;
+		// Copy the shared references out of `self` so the callbacks capture them
+		// rather than `self`, leaving `self.slv` free to be borrowed mutably.
+		let candidates = self.candidates;
+		let base = self.base;
+		let mut witness = None;
+		let mut core = None;
+		let status = self.slv.solve_assuming(
+			base.iter().copied().chain(tests.iter().copied()),
+			|sol| witness = Some(candidates.iter().map(|c| c.view.val(sol)).collect()),
+			|chk| core = Some(tests.iter().map(|&t| chk.fail(t)).collect()),
+		);
+		match status {
+			Status::Satisfied => {
+				Probe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
+			}
+			Status::Unsatisfiable => {
+				Probe::Unsat(core.expect("an unsatisfiable probe must invoke the failure callback"))
+			}
+			// `solve_assuming` only ever yields the three states above, but folding
+			// `Complete` into `Unknown` keeps the match total and conservative.
+			Status::Unknown | Status::Complete => Probe::Unknown,
+		}
+	}
+
+	/// Record the witnessed value of every actively probed, not-yet-forced
+	/// candidate.
+	fn harvest(&mut self, values: &[bool]) {
+		for (i, &value) in values.iter().enumerate() {
+			if matches!(self.modes[i], Mode::Probe) && self.track[i].forced.is_none() {
+				if value {
+					self.track[i].seen_true = true;
+				} else {
+					self.track[i].seen_false = true;
+				}
 			}
 		}
 	}
-}
 
-/// Assemble a feasible [`FacetReport`] from the bookkeeping, taking carried
-/// candidates' classes verbatim.
-fn finalize(modes: &[Mode], track: &[Tracking]) -> FacetReport {
-	let mut classes = Vec::with_capacity(modes.len());
-	let mut facets = Vec::new();
-	for (i, mode) in modes.iter().enumerate() {
-		let class = match *mode {
-			Mode::Probe => track[i].class(),
-			Mode::Carry(class) => class,
-		};
-		if class == Class::Facet {
-			facets.push(i);
+	/// Classify every candidate and assemble the report. The setup is shared
+	/// across strategies — constants are forced, then the feasibility probe
+	/// seeds the harvest — after which the one-sided candidates are resolved
+	/// according to `strategy`.
+	fn run(&mut self, strategy: Strategy) -> FacetReport {
+		let n = self.candidates.len();
+
+		// Constant candidates are forced without probing.
+		for i in 0..n {
+			if matches!(self.modes[i], Mode::Probe)
+				&& let BoolView::Const(b) = self.candidates[i].view.0
+			{
+				self.track[i].forced = Some(b);
+			}
 		}
-		classes.push((i, class));
+
+		// Feasibility and the initial harvest.
+		match self.probe(&[]) {
+			Probe::Unsat(_) => {
+				return FacetReport {
+					feasible: false,
+					classes: Vec::new(),
+					facets: Vec::new(),
+				};
+			}
+			// No witness to harvest: every actively probed, non-constant candidate
+			// stays undetermined.
+			Probe::Unknown => return self.finalize(),
+			Probe::Sat(values) => self.harvest(&values),
+		}
+
+		match strategy {
+			Strategy::PerCandidate => self.resolve_per_candidate(),
+			Strategy::Bundled => {
+				let frontier: Vec<usize> = (0..n).filter(|&i| self.needs_probe(i)).collect();
+				self.resolve_group(&frontier);
+			}
+		}
+
+		self.finalize()
 	}
-	FacetReport {
-		feasible: true,
-		classes,
-		facets,
+
+	/// Resolve the one-sided candidates one at a time, probing each candidate's
+	/// unseen polarity on its own (the baseline strategy). Each satisfiable
+	/// probe also harvests the others, so a witness can settle several
+	/// candidates at once and the loop shrinks faster than one candidate per
+	/// probe.
+	fn resolve_per_candidate(&mut self) {
+		let n = self.candidates.len();
+		while let Some(i) = (0..n).find(|&i| self.needs_probe(i)) {
+			self.probe_one(i);
+		}
+	}
+
+	/// Probe candidate `i`'s unseen polarity on its own and settle it: a
+	/// satisfiable probe witnesses the polarity (making `i` a facet and
+	/// harvesting the others), an unsatisfiable one forces `i`, and an
+	/// interrupted one gives up on `i`.
+	fn probe_one(&mut self, i: usize) {
+		let test = self.unseen_lit(i);
+		match self.probe(&[test]) {
+			Probe::Sat(values) => self.harvest(&values),
+			Probe::Unsat(_) => self.force_to_seen(i),
+			Probe::Unknown => self.track[i].gave_up = true,
+		}
+	}
+
+	/// Resolve a group of one-sided candidates with a single bundled probe of
+	/// all their unseen polarities, recursing on the unsatisfiable core to
+	/// localize the forced ones.
+	///
+	/// Every member of `group` that is still one-sided on entry is settled
+	/// before this returns; a sibling branch's satisfiable witness may settle
+	/// some early, which the entry filter then skips. Correctness never rests
+	/// on the core: a candidate becomes a facet only by being witnessed in its
+	/// unseen polarity, and forced only by a probe — either
+	/// [`Self::probe_one`] or a *singleton* core, whose validity (`base`
+	/// together with the core's unseen literal is unsatisfiable) the solver
+	/// guarantees even when the core is not minimal. A non-minimal core
+	/// therefore only ever costs extra probes.
+	fn resolve_group(&mut self, group: &[usize]) {
+		let pending: Vec<usize> = group
+			.iter()
+			.copied()
+			.filter(|&i| self.needs_probe(i))
+			.collect();
+		match pending.as_slice() {
+			[] => {}
+			// One candidate left: a plain unseen-polarity probe, no bundle needed.
+			[only] => self.probe_one(*only),
+			_ => {
+				let tests: Vec<View<bool>> = pending.iter().map(|&i| self.unseen_lit(i)).collect();
+				match self.probe(&tests) {
+					// The bundle is jointly satisfiable, so the witness flips every
+					// member to its unseen polarity: all of `pending` are facets.
+					Probe::Sat(values) => self.harvest(&values),
+					Probe::Unknown => {
+						for &i in &pending {
+							self.track[i].gave_up = true;
+						}
+					}
+					Probe::Unsat(core_flags) => {
+						let core: Vec<usize> = pending
+							.iter()
+							.copied()
+							.zip(core_flags)
+							.filter_map(|(i, used)| used.then_some(i))
+							.collect();
+						if let [only] = core.as_slice() {
+							// A singleton core proves this candidate's unseen
+							// polarity unreachable, so it is forced; the rest of the
+							// bundle were not implicated by this conflict.
+							self.force_to_seen(*only);
+							let rest: Vec<usize> =
+								pending.iter().copied().filter(|&i| i != *only).collect();
+							self.resolve_group(&rest);
+						} else if core.is_empty() || core.len() == pending.len() {
+							// The core gives no usable split (it implicates nothing
+							// or everything), so bisect what was probed. Each half is
+							// re-probed, so correctness does not depend on the core.
+							let mid = pending.len() / 2;
+							self.resolve_group(&pending[..mid]);
+							self.resolve_group(&pending[mid..]);
+						} else {
+							// A strict, multi-candidate core is jointly
+							// unsatisfiable: recurse into it to localize the forced
+							// candidates, then resolve the rest, which this conflict
+							// did not implicate.
+							let rest: Vec<usize> = pending
+								.iter()
+								.copied()
+								.filter(|i| !core.contains(i))
+								.collect();
+							self.resolve_group(&core);
+							self.resolve_group(&rest);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Assemble a feasible [`FacetReport`] from the bookkeeping, taking carried
+	/// candidates' classes verbatim.
+	fn finalize(&self) -> FacetReport {
+		let mut classes = Vec::with_capacity(self.modes.len());
+		let mut facets = Vec::new();
+		for (i, mode) in self.modes.iter().enumerate() {
+			let class = match *mode {
+				Mode::Probe => self.track[i].class(),
+				Mode::Carry(class) => class,
+			};
+			if class == Class::Facet {
+				facets.push(i);
+			}
+			classes.push((i, class));
+		}
+		FacetReport {
+			feasible: true,
+			classes,
+			facets,
+		}
 	}
 }
 
@@ -512,8 +757,8 @@ mod tests {
 
 	use crate::{
 		facet::{
-			Candidate, Class, FacetReport, Weight, compute_facets, recompute_facets, weigh_facet,
-			weigh_facets,
+			Candidate, Class, Classifier, FacetReport, Mode, Strategy, Weight, compute_facets,
+			compute_facets_bundled, recompute_facets, weigh_facet, weigh_facets,
 		},
 		model::Model,
 		solver::{BoolView, Solver, Status, TerminationSignal, View},
@@ -1131,5 +1376,321 @@ mod tests {
 			vec![0, 1, 2]
 		);
 		assert!(weights.iter().all(|&(_, w)| w == Weight::Unknown));
+	}
+
+	/// Bundled probing must reach exactly the same report as per-candidate
+	/// probing, and both must agree with the per-literal brute-force oracle.
+	/// This is the correctness guarantee that makes bundling a pure
+	/// accelerator. Only valid for feasible models, where every candidate is
+	/// classified.
+	fn check_strategies_agree(slv: &mut Solver, candidates: &[Candidate], base: &[View<bool>]) {
+		let per_candidate = compute_facets(slv, candidates, base);
+		let bundled = compute_facets_bundled(slv, candidates, base);
+		assert_eq!(
+			bundled, per_candidate,
+			"bundled report must equal the per-candidate report"
+		);
+		let reference = brute_force(slv, candidates, base);
+		let bundled_classes: Vec<Class> = bundled.classes.iter().map(|&(_, c)| c).collect();
+		assert_eq!(
+			bundled_classes, reference,
+			"bundled classes must equal the brute-force reference"
+		);
+	}
+
+	/// A clause `x ∨ y ∨ z` leaves every literal a facet: assuming all three
+	/// unseen polarities at once is satisfiable, so bundling settles them in
+	/// one probe.
+	#[test]
+	fn bundled_matches_on_a_clause() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		let z = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into(), z.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, x), "x"),
+			candidate(map.get(&mut slv, y), "y"),
+			candidate(map.get(&mut slv, z), "z"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// A unit clause forces `x`. Bundling learns it from a singleton core (only
+	/// `x`'s flipped polarity is in the conflict), exercising the singleton
+	/// arm.
+	#[test]
+	fn bundled_matches_on_a_unit_clause() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		prb.proposition(Formula::Atom(x)).post().unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, x), "x"),
+			candidate(map.get(&mut slv, y), "y"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// Under exactly-one over `{a, b, c}` the bundle of all unseen polarities
+	/// is jointly unsatisfiable, so bundling must split on the core (a partial
+	/// core followed by a bisection of the remainder) and still reach the
+	/// all-facets report.
+	#[test]
+	fn bundled_matches_on_exactly_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![a.into(), b.into(), c.into()]))
+			.post()
+			.unwrap();
+		for (p, q) in [(a, b), (a, c), (b, c)] {
+			prb.proposition(Formula::Or(vec![(!p).into(), (!q).into()]))
+				.post()
+				.unwrap();
+		}
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// An implication chain `a -> b -> c` keeps all three free in some
+	/// solution, a mix of satisfiable and unsatisfiable sub-bundles.
+	#[test]
+	fn bundled_matches_on_an_implication_chain() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// A mix of facets and literals forced in both polarities, so bundling has
+	/// to confirm facets, force a true, and force a false in one pass.
+	#[test]
+	fn bundled_matches_on_a_mixed_model() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![a.into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Atom(c)).post().unwrap();
+		prb.proposition(Formula::Not(Box::new(Formula::Atom(d))))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+			candidate(map.get(&mut slv, d), "d"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// A richer model: two exactly-one groups, a free Boolean, and a
+	/// cross-group implication. It interleaves satisfiable bundles with core
+	/// splits and drives the recursion deeper than any single shape above.
+	#[test]
+	fn bundled_matches_on_a_composite_model() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		let free = prb.new_bool_decision();
+		for group in [[a, b, c], [d, e, f]] {
+			prb.proposition(Formula::Or(group.iter().map(|&v| v.into()).collect()))
+				.post()
+				.unwrap();
+			for i in 0..group.len() {
+				for j in (i + 1)..group.len() {
+					prb.proposition(Formula::Or(vec![(!group[i]).into(), (!group[j]).into()]))
+						.post()
+						.unwrap();
+				}
+			}
+		}
+		// Link the two groups so a satisfiable bundle in one constrains the other.
+		prb.proposition(Formula::Or(vec![(!a).into(), d.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates: Vec<_> = [
+			("a", a),
+			("b", b),
+			("c", c),
+			("d", d),
+			("e", e),
+			("f", f),
+			("free", free),
+		]
+		.into_iter()
+		.map(|(label, view)| candidate(map.get(&mut slv, view), label))
+		.collect();
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// Candidates that are exact negations of each other share an unseen
+	/// literal inside a bundle (a duplicated assumption). Bundling must still
+	/// classify both as facets, exactly as the per-candidate strategy does.
+	#[test]
+	fn bundled_matches_on_polarity_symmetric_candidates() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let xv = map.get(&mut slv, x);
+		let candidates = [candidate(xv, "x"), candidate(!xv, "not_x")];
+		check_strategies_agree(&mut slv, &candidates, &[]);
+	}
+
+	/// Bundling must respect a non-empty base. Along `a -> b -> c` with `b`
+	/// asserted, `b` and `c` are forced true while `a` stays a facet.
+	#[test]
+	fn bundled_matches_under_a_non_empty_base() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let bv = map.get(&mut slv, b);
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(bv, "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+		check_strategies_agree(&mut slv, &candidates, &[bv]);
+	}
+
+	/// An infeasible base yields the same infeasible report from either
+	/// strategy: no facets, no classes. (The brute-force helper classifies
+	/// against an empty solution set differently, so it is not used here.)
+	#[test]
+	fn bundled_reports_infeasible_base() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let xv = map.get(&mut slv, x);
+		let yv = map.get(&mut slv, y);
+		let candidates = [candidate(xv, "x"), candidate(yv, "y")];
+
+		let bundled = compute_facets_bundled(&mut slv, &candidates, &[!xv, !yv]);
+		let per_candidate = compute_facets(&mut slv, &candidates, &[!xv, !yv]);
+		assert_eq!(bundled, per_candidate);
+		assert!(!bundled.feasible);
+		assert!(bundled.facets.is_empty());
+		assert!(bundled.classes.is_empty());
+	}
+
+	/// When the very first probe is interrupted, bundling reports every
+	/// candidate as undetermined, exactly as the per-candidate strategy does.
+	#[test]
+	fn bundled_interrupted_is_undetermined() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		let z = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into(), z.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, x), "x"),
+			candidate(map.get(&mut slv, y), "y"),
+			candidate(map.get(&mut slv, z), "z"),
+		];
+
+		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
+		let report = compute_facets_bundled(&mut slv, &candidates, &[]);
+		assert!(report.feasible);
+		assert!(report.facets.is_empty());
+		assert!(
+			report
+				.classes
+				.iter()
+				.all(|&(_, c)| c == Class::Undetermined)
+		);
+	}
+
+	/// Bundling resolves a facet-heavy candidate set in the fewest possible
+	/// probes — one feasibility probe and one satisfiable bundle — where
+	/// per-candidate probing fans out across the candidates. The report is
+	/// identical either way; only the probe count differs.
+	#[test]
+	fn bundled_uses_fewer_probes_when_facets_dominate() {
+		// Six independent free Booleans: every candidate is a facet, and assuming
+		// all six unseen polarities at once is satisfiable.
+		let build = || {
+			let mut prb = Model::default();
+			let vars: Vec<_> = (0..6).map(|_| prb.new_bool_decision()).collect();
+			let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+			let candidates: Vec<_> = vars
+				.iter()
+				.enumerate()
+				.map(|(i, &v)| candidate(map.get(&mut slv, v), &format!("v{i}")))
+				.collect();
+			(slv, candidates)
+		};
+
+		let (mut slv_pc, cands_pc) = build();
+		let modes_pc = vec![Mode::Probe; cands_pc.len()];
+		let mut per_candidate = Classifier::new(&mut slv_pc, &cands_pc, &[], &modes_pc);
+		let report_pc = per_candidate.run(Strategy::PerCandidate);
+		let probes_pc = per_candidate.probes;
+
+		let (mut slv_b, cands_b) = build();
+		let modes_b = vec![Mode::Probe; cands_b.len()];
+		let mut bundled = Classifier::new(&mut slv_b, &cands_b, &[], &modes_b);
+		let report_b = bundled.run(Strategy::Bundled);
+		let probes_b = bundled.probes;
+
+		assert_eq!(report_pc, report_b);
+		assert_eq!(report_b.facets.len(), 6);
+		// The theoretical minimum: feasibility probe plus one satisfiable bundle.
+		assert_eq!(probes_b, 2);
+		assert!(
+			probes_b < probes_pc,
+			"bundled used {probes_b} probes, per-candidate {probes_pc}"
+		);
 	}
 }
