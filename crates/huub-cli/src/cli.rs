@@ -298,6 +298,20 @@ pub(crate) struct FacetArgs {
 	/// interactive prompt.
 	#[arg(short = 'l', long)]
 	pub(crate) list: bool,
+	/// Compute each facet's weight — how many facets asserting it would remove
+	/// — print the facets sorted by weight, and exit. Implies `--list`.
+	///
+	/// Weighing is opt-in because it is expensive: it costs up to one solver
+	/// recomputation per facet (`O(|facets|²)` probes in the worst case). To
+	/// weigh only a few candidates of interest, use `--weigh` instead.
+	#[arg(short = 'w', long)]
+	pub(crate) weights: bool,
+	/// Weigh only the named candidate, then exit (repeatable): like `--weights`
+	/// but restricted to the candidates you ask for, which is far cheaper than
+	/// weighing the whole set. Each must be a facet at this point. Implies
+	/// `--list`.
+	#[arg(long = "weigh", value_name = "LABEL")]
+	pub(crate) weigh: Vec<String>,
 	/// Assert a candidate before exploring (repeatable): `LABEL` or
 	/// `LABEL=true` asserts the candidate true, `LABEL=false` asserts it
 	/// false.
@@ -537,11 +551,44 @@ mod tests {
 			panic!("expected the facet subcommand");
 		};
 		assert!(args.list);
+		assert!(!args.weights);
 		assert_eq!(args.path, PathBuf::from("model.fzn.json"));
 		assert_eq!(
 			args.assertions,
 			vec!["gpu=true".to_owned(), "premium".to_owned()]
 		);
+	}
+
+	#[test]
+	fn facet_weights_flag_parses() {
+		for flag in ["--weights", "-w"] {
+			let cli = Cli::try_parse_from(["huub", "facet", flag, "model.fzn.json"]).unwrap();
+			let Some(Command::Facet(args)) = &cli.command else {
+				panic!("expected the facet subcommand");
+			};
+			assert!(args.weights, "{flag} should set weights");
+			assert!(!args.list);
+			assert!(args.weigh.is_empty());
+		}
+	}
+
+	#[test]
+	fn facet_weigh_option_collects_labels() {
+		let cli = Cli::try_parse_from([
+			"huub",
+			"facet",
+			"--weigh",
+			"gpu",
+			"--weigh",
+			"ssd2tb",
+			"model.fzn.json",
+		])
+		.unwrap();
+		let Some(Command::Facet(args)) = &cli.command else {
+			panic!("expected the facet subcommand");
+		};
+		assert_eq!(args.weigh, vec!["gpu".to_owned(), "ssd2tb".to_owned()]);
+		assert!(!args.weights);
 	}
 
 	#[test]
