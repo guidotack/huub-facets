@@ -146,6 +146,60 @@ mod tests {
 		);
 	}
 
+	/// `huub facet --weights` weighs every facet end-to-end and emits the
+	/// machine-readable weights line, sorted most-restrictive first: the 4K
+	/// screen collapses the whole configuration (weight 7) while the 2 TB SSD
+	/// removes only three facets.
+	#[test]
+	fn facet_weights_reports_restrictiveness() {
+		use std::ffi::OsString;
+
+		let args: Vec<OsString> = vec![
+			"huub".into(),
+			"facet".into(),
+			"--weights".into(),
+			"./corpus/facet_laptop_config.fzn.json".into(),
+		];
+		let cli = huub_cli::Cli::try_parse_from(args).expect("parse facet arguments");
+		let mut out = Vec::new();
+		let mut cli = cli.with_stdout(&mut out);
+		cli.run().expect("facet subcommand failed");
+		drop(cli);
+		let out = String::from_utf8(out).expect("solver produced non-UTF-8 output");
+
+		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7"), "{out}");
+		assert!(out.contains("ssd2tb=3"), "{out}");
+	}
+
+	/// `huub facet --weigh gpu --weigh ssd2tb` weighs only the two named
+	/// candidates — far cheaper than the whole set — and omits the rest.
+	#[test]
+	fn facet_weigh_option_weighs_only_the_named_candidates() {
+		use std::ffi::OsString;
+
+		let args: Vec<OsString> = vec![
+			"huub".into(),
+			"facet".into(),
+			"--weigh".into(),
+			"gpu".into(),
+			"--weigh".into(),
+			"ssd2tb".into(),
+			"./corpus/facet_laptop_config.fzn.json".into(),
+		];
+		let cli = huub_cli::Cli::try_parse_from(args).expect("parse facet arguments");
+		let mut out = Vec::new();
+		let mut cli = cli.with_stdout(&mut out);
+		cli.run().expect("facet subcommand failed");
+		drop(cli);
+		let out = String::from_utf8(out).expect("solver produced non-UTF-8 output");
+
+		assert!(
+			out.contains("%%%mzn-facet-weights: [ssd2tb=3, gpu=2]"),
+			"{out}"
+		);
+		assert!(!out.contains("screen4k"), "{out}");
+	}
+
 	assert_first_solution!(seq_search_1);
 	assert_first_solution!(seq_search_2);
 	assert_first_solution!(seq_search_3);

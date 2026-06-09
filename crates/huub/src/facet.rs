@@ -127,6 +127,24 @@ struct Tracking {
 	gave_up: bool,
 }
 
+/// How many facets asserting a given facet would remove from the current facet
+/// set — the design's "more informative" restrictiveness measure.
+///
+/// For a facet `f` under base `A` the weight is
+/// `|facets(A)| − |facets(A ∪ {f})|`: a high weight means asserting `f`
+/// collapses many remaining choices at once, while a weight of one means it
+/// removes only `f` itself. Produced by [`weigh_facets`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Weight {
+	/// Asserting the facet removes exactly this many facets. Always at least
+	/// one, because asserting `f` forces `f` and so removes `f` from the set.
+	Exact(usize),
+	/// A probe was interrupted while recomputing the post-assertion facets, so
+	/// how many facets the assertion removes is not known. Surfaced honestly
+	/// rather than guessed, mirroring [`Class::Undetermined`].
+	Unknown,
+}
+
 impl Tracking {
 	/// The class implied by the current bookkeeping for an actively probed
 	/// candidate.
@@ -212,6 +230,157 @@ pub fn recompute_facets(
 		modes[i] = Mode::Probe;
 	}
 	classify(slv, candidates, base, &modes)
+}
+
+/// Weigh every facet in `report`: for each facet `f`, compute how many facets
+/// asserting `f` would remove, `|facets(A)| − |facets(A ∪ {f})|`.
+///
+/// Where [`compute_facets`] reports *how much* freedom remains, a weight
+/// reports *how much* asserting a particular facet would spend — the design's
+/// more informative restrictiveness measure. It is opt-in because it is
+/// expensive: each facet costs one incremental [`recompute_facets`] (up to
+/// `report.facets.len()` probes), so weighing the whole set is `O(|facets|²)`
+/// probes in the worst case, whereas [`compute_facets`] and
+/// [`recompute_facets`] stay cheap.
+///
+/// `base` must be the assumptions under which `report` was computed (the same
+/// `base` passed to the call that produced it); each facet is then weighed
+/// under `base` extended with that facet's literal, reusing `report` as the
+/// parent of the recomputation. The returned vector pairs every facet index
+/// from [`report.facets`](FacetReport::facets), in the same order, with its
+/// [`Weight`]; a facet whose recomputation is interrupted is reported
+/// [`Weight::Unknown`] rather than guessed.
+///
+/// Only the *true* (asserted) polarity is weighed, matching the interactive
+/// tool's `assert` default. A facet is symmetric, but the freedom its two
+/// polarities remove is not; weighing the negation instead is a matter of
+/// extending `base` with `!candidates[i].view`.
+///
+/// ```
+/// # extern crate huub;
+/// # use huub::{
+/// # 	facet::{compute_facets, weigh_facets, Candidate, Weight},
+/// # 	model::Model,
+/// # 	solver::Solver,
+/// # };
+/// # let mut model = Model::default();
+/// # let gpu = model.new_bool_decision();
+/// # let battery = model.new_bool_decision();
+/// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+/// let candidates = vec![
+/// 	Candidate {
+/// 		label: "gpu".to_owned(),
+/// 		view: map.get(&mut solver, gpu),
+/// 	},
+/// 	Candidate {
+/// 		label: "battery".to_owned(),
+/// 		view: map.get(&mut solver, battery),
+/// 	},
+/// ];
+///
+/// let report = compute_facets(&mut solver, &candidates, &[]);
+/// for (i, weight) in weigh_facets(&mut solver, &candidates, &[], &report) {
+/// 	match weight {
+/// 		Weight::Exact(removed) => {
+/// 			println!(
+/// 				"{}: asserting it removes {removed} facets",
+/// 				candidates[i].label
+/// 			)
+/// 		}
+/// 		Weight::Unknown => println!("{}: weight unknown", candidates[i].label),
+/// 	}
+/// }
+/// ```
+pub fn weigh_facets(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	report: &FacetReport,
+) -> Vec<(usize, Weight)> {
+	report
+		.facets
+		.iter()
+		.map(|&i| (i, weigh_facet(slv, candidates, base, report, i)))
+		.collect()
+}
+
+/// Weigh a single facet: how many facets asserting candidate `index` would
+/// remove, `|facets(A)| − |facets(A ∪ {candidate})|`.
+///
+/// This is the per-facet primitive behind [`weigh_facets`]; call it directly to
+/// weigh only a few candidates of interest without paying for the whole set
+/// (each facet costs one [`recompute_facets`]). The same conventions apply:
+/// only the true polarity is weighed, `base` must be the assumptions under
+/// which `report` was computed, and an interrupted recomputation yields
+/// [`Weight::Unknown`].
+///
+/// `index` must be a facet in `report` (a position listed in
+/// [`report.facets`](FacetReport::facets)); the weight of a forced or absent
+/// candidate is not meaningful.
+///
+/// ```
+/// # extern crate huub;
+/// # use huub::{
+/// # 	facet::{compute_facets, weigh_facet, Candidate, Weight},
+/// # 	model::Model,
+/// # 	solver::Solver,
+/// # };
+/// # let mut model = Model::default();
+/// # let gpu = model.new_bool_decision();
+/// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+/// let candidates = vec![Candidate {
+/// 	label: "gpu".to_owned(),
+/// 	view: map.get(&mut solver, gpu),
+/// }];
+///
+/// let report = compute_facets(&mut solver, &candidates, &[]);
+/// // A free Boolean is a facet; asserting it removes only itself.
+/// assert_eq!(
+/// 	weigh_facet(&mut solver, &candidates, &[], &report, 0),
+/// 	Weight::Exact(1)
+/// );
+/// ```
+pub fn weigh_facet(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	report: &FacetReport,
+	index: usize,
+) -> Weight {
+	debug_assert!(
+		report.facets.contains(&index),
+		"weigh_facet requires a current facet"
+	);
+	let mut extended = Vec::with_capacity(base.len() + 1);
+	extended.extend_from_slice(base);
+	extended.push(candidates[index].view);
+	let child = recompute_facets(slv, candidates, &extended, report);
+	weight_of(report, &child)
+}
+
+/// The weight implied by recomputing the facets after asserting one of them.
+///
+/// Only the parent's facets are re-probed by [`recompute_facets`], so they are
+/// the only candidates an interrupted probe can leave [`Class::Undetermined`].
+/// An undetermined facet could still be either a facet or forced under the
+/// tighter base, so the post-assertion count — and thus the weight — is not yet
+/// known; the weight is exact only when every re-probed facet was decided.
+fn weight_of(parent: &FacetReport, child: &FacetReport) -> Weight {
+	let undetermined = child
+		.classes
+		.iter()
+		.any(|&(i, class)| class == Class::Undetermined && parent.facets.contains(&i));
+	if undetermined {
+		return Weight::Unknown;
+	}
+	// By monotonicity `child.facets ⊆ parent.facets`, so this never underflows;
+	// the asserted facet is always forced, so at least one facet is removed.
+	let removed = parent.facets.len() - child.facets.len();
+	debug_assert!(
+		removed >= 1,
+		"asserting a facet must remove at least the facet itself"
+	);
+	Weight::Exact(removed)
 }
 
 /// Run one probe and, on success, harvest the value of every candidate from the
@@ -342,7 +511,10 @@ mod tests {
 	use pindakaas::propositional_logic::Formula;
 
 	use crate::{
-		facet::{Candidate, Class, FacetReport, compute_facets, recompute_facets},
+		facet::{
+			Candidate, Class, FacetReport, Weight, compute_facets, recompute_facets, weigh_facet,
+			weigh_facets,
+		},
 		model::Model,
 		solver::{BoolView, Solver, Status, TerminationSignal, View},
 	};
@@ -390,6 +562,28 @@ mod tests {
 					(false, true) => Class::ForcedFalse,
 					(false, false) => Class::Undetermined,
 				}
+			})
+			.collect()
+	}
+
+	/// Reference weigher: assert each facet's true polarity and recount the
+	/// facets from scratch with a full [`compute_facets`]. The incremental
+	/// [`weigh_facets`] must agree with this on models that solve to
+	/// completion.
+	fn brute_force_weights(
+		slv: &mut Solver,
+		candidates: &[Candidate],
+		base: &[View<bool>],
+		report: &FacetReport,
+	) -> Vec<(usize, Weight)> {
+		report
+			.facets
+			.iter()
+			.map(|&i| {
+				let mut extended = base.to_vec();
+				extended.push(candidates[i].view);
+				let child = compute_facets(slv, candidates, &extended);
+				(i, Weight::Exact(report.facets.len() - child.facets.len()))
 			})
 			.collect()
 	}
@@ -733,5 +927,209 @@ mod tests {
 				.iter()
 				.all(|&(_, c)| c == Class::Undetermined)
 		);
+	}
+
+	/// Weights are the per-facet restrictiveness number: along the chain
+	/// `a -> b -> c`, asserting `a` forces `b` and `c` (weight 3), asserting
+	/// `b` forces `c` but frees `a` (weight 2), and asserting `c` frees both
+	/// (weight 1). The incremental weigher must match the from-scratch
+	/// reference.
+	#[test]
+	fn weights_match_brute_force_on_implication_chain() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		// `a -> b` and `b -> c`, written as clauses, leaving every variable free
+		// in at least one solution so all three are facets.
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(report.facets, vec![0, 1, 2]);
+
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		assert_eq!(
+			weights,
+			vec![
+				(0, Weight::Exact(3)),
+				(1, Weight::Exact(2)),
+				(2, Weight::Exact(1)),
+			]
+		);
+		assert_eq!(
+			weights,
+			brute_force_weights(&mut slv, &candidates, &[], &report)
+		);
+	}
+
+	/// Weighing a single facet agrees with the corresponding entry of weighing
+	/// the whole set: the per-facet primitive and the bulk helper share the
+	/// same recomputation.
+	#[test]
+	fn weigh_facet_matches_the_bulk_weigher() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		let bulk = weigh_facets(&mut slv, &candidates, &[], &report);
+		// Weighing just the middle facet reproduces its bulk weight (2) without
+		// touching the others.
+		let single = weigh_facet(&mut slv, &candidates, &[], &report, 1);
+		assert_eq!(single, Weight::Exact(2));
+		assert_eq!(
+			Some((1, single)),
+			bulk.iter().copied().find(|&(i, _)| i == 1)
+		);
+	}
+
+	/// Weights are taken relative to the current base, not the empty one. Along
+	/// `a -> b -> c` with `c` already asserted, only `a` and `b` are facets;
+	/// asserting `a` then forces `b` (weight 2) while asserting `b` leaves `a`
+	/// free (weight 1).
+	#[test]
+	fn weights_respect_a_non_empty_base() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let cv = map.get(&mut slv, c);
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(cv, "c"),
+		];
+
+		// With `c` asserted, `c` is forced and only `a` and `b` remain facets.
+		let base = [cv];
+		let report = compute_facets(&mut slv, &candidates, &base);
+		assert_eq!(report.facets, vec![0, 1]);
+
+		let weights = weigh_facets(&mut slv, &candidates, &base, &report);
+		assert_eq!(weights, vec![(0, Weight::Exact(2)), (1, Weight::Exact(1))]);
+		assert_eq!(
+			weights,
+			brute_force_weights(&mut slv, &candidates, &base, &report)
+		);
+	}
+
+	/// Under an exactly-one constraint asserting any member forces every other
+	/// member off, so each facet collapses the whole set: every weight equals
+	/// the number of facets.
+	#[test]
+	fn exactly_one_weights_equal_the_facet_count() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![a.into(), b.into(), c.into()]))
+			.post()
+			.unwrap();
+		for (p, q) in [(a, b), (a, c), (b, c)] {
+			prb.proposition(Formula::Or(vec![(!p).into(), (!q).into()]))
+				.post()
+				.unwrap();
+		}
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(report.facets, vec![0, 1, 2]);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		assert!(weights.iter().all(|&(_, w)| w == Weight::Exact(3)));
+		assert_eq!(
+			weights,
+			brute_force_weights(&mut slv, &candidates, &[], &report)
+		);
+	}
+
+	/// Under a single `at least one` clause with no upper bound, asserting a
+	/// member removes only that member, so every weight is one.
+	#[test]
+	fn at_least_one_weights_are_one() {
+		let mut prb = Model::default();
+		let vars: Vec<_> = (0..4).map(|_| prb.new_bool_decision()).collect();
+		prb.proposition(Formula::Or(vars.iter().map(|&v| v.into()).collect()))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let labels = ["a", "b", "c", "d"];
+		let candidates: Vec<_> = vars
+			.iter()
+			.zip(labels)
+			.map(|(&v, label)| candidate(map.get(&mut slv, v), label))
+			.collect();
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(report.facets, vec![0, 1, 2, 3]);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		assert!(weights.iter().all(|&(_, w)| w == Weight::Exact(1)));
+	}
+
+	/// A weight whose recomputation is interrupted is reported
+	/// [`Weight::Unknown`] rather than guessed, mirroring the engine's handling
+	/// of an undetermined class. The facets are computed cleanly first, then
+	/// the terminate callback interrupts every subsequent probe.
+	#[test]
+	fn interrupted_weight_is_unknown() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		let z = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into(), z.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, x), "x"),
+			candidate(map.get(&mut slv, y), "y"),
+			candidate(map.get(&mut slv, z), "z"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(report.facets, vec![0, 1, 2]);
+
+		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		assert_eq!(
+			weights.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
+			vec![0, 1, 2]
+		);
+		assert!(weights.iter().all(|&(_, w)| w == Weight::Unknown));
 	}
 }
