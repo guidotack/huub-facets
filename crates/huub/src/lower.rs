@@ -695,6 +695,11 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			.into_iter()
 			.map(|(label, view)| (label, map.get(&mut slv, view)))
 			.collect();
+		let facets = meta
+			.facets
+			.into_iter()
+			.map(|(label, view)| (label, map.get(&mut slv, view)))
+			.collect();
 		Ok((
 			slv,
 			FlatZincSolverMeta {
@@ -702,6 +707,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 				stats: meta.stats,
 				goal,
 				assumptions,
+				facets,
 			},
 		))
 	}
