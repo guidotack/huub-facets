@@ -62,6 +62,7 @@
 
 pub mod actions;
 pub mod constraints;
+pub mod facet;
 pub mod helpers;
 pub mod lower;
 pub mod model;
