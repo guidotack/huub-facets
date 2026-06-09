@@ -146,6 +146,34 @@ impl Tracking {
 /// The candidates should be fully reified Boolean views (see the module
 /// documentation); the `base` literals are the currently asserted facets, if
 /// any. Indices in the returned [`FacetReport`] are positions in `candidates`.
+///
+/// ```
+/// # extern crate huub;
+/// # use huub::{
+/// # 	facet::{compute_facets, Candidate},
+/// # 	model::Model,
+/// # 	solver::Solver,
+/// # };
+/// # let mut model = Model::default();
+/// # let gpu = model.new_bool_decision();
+/// # let battery = model.new_bool_decision();
+/// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+/// let candidates = vec![
+/// 	Candidate {
+/// 		label: "gpu".to_owned(),
+/// 		view: map.get(&mut solver, gpu),
+/// 	},
+/// 	Candidate {
+/// 		label: "battery".to_owned(),
+/// 		view: map.get(&mut solver, battery),
+/// 	},
+/// ];
+///
+/// let report = compute_facets(&mut solver, &candidates, &[]);
+/// for &i in &report.facets {
+/// 	println!("facet: {}", candidates[i].label);
+/// }
+/// ```
 pub fn compute_facets(
 	slv: &mut Solver,
 	candidates: &[Candidate],
