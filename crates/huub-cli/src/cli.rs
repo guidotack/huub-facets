@@ -306,6 +306,11 @@ pub(crate) struct FacetArgs {
 	/// weigh only a few candidates of interest, use `--weigh` instead.
 	#[arg(short = 'w', long)]
 	pub(crate) weights: bool,
+	/// Print a representative solution for the current assumptions and exit,
+	/// instead of starting the interactive prompt. The solution is wrapped in
+	/// `%%%mzn-sol-begin`/`%%%mzn-sol-end` markers so MiniZinc can render it.
+	#[arg(long)]
+	pub(crate) solution: bool,
 	/// Weigh only the named candidate, then exit (repeatable): like `--weights`
 	/// but restricted to the candidates you ask for, which is far cheaper than
 	/// weighing the whole set. Each must be a facet at this point. Implies

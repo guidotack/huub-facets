@@ -148,14 +148,19 @@ fn load_and_lower(
 	lower_instance(load_fzn(path)?, int_eager_limit, restart, cadical)
 }
 
+/// Mapping from FlatZinc identifiers to the solver views holding their values,
+/// used to render a [`Solution`] as FlatZinc output. This is the type of
+/// [`FlatZincSolverMeta::names`].
+pub(crate) type FznVarMap = FxHashMap<ArcKey<Variable<FznIdent>>, AnyView>;
+
 /// Solution struct to display the results of the solver
-struct SolutionWrap<'a> {
+pub(crate) struct SolutionWrap<'a> {
 	/// FlatZinc instance
-	fzn: &'a FlatZinc<FznIdent>,
+	pub(crate) fzn: &'a FlatZinc<FznIdent>,
 	/// Mapping from solver views to solution values
-	sol: Solution<'a>,
+	pub(crate) sol: Solution<'a>,
 	/// Mapping from FlatZinc identifiers to solver views
-	var_map: &'a FxHashMap<ArcKey<Variable<FznIdent>>, AnyView>,
+	pub(crate) var_map: &'a FznVarMap,
 }
 
 /// Print a statistics block formulated for MiniZinc

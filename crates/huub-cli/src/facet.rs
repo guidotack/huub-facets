@@ -11,19 +11,29 @@
 
 use std::{
 	io::{BufRead, Write},
+	sync::Arc,
 	time::Instant,
 };
 
+use flatzinc_serde::FlatZinc;
 use huub::{
 	facet::{
 		Candidate, Class, FacetReport, Weight, compute_facets_bundled, recompute_facets,
 		weigh_facet,
 	},
 	lower::Lowerer,
-	solver::{Solver, TerminationSignal, View},
+	model::deserialize::flatzinc::FznIdent,
+	solver::{Solver, Status, TerminationSignal, View},
 };
 
-use crate::{LoweredInstance, cli::FacetArgs, load_and_lower};
+use crate::{FznVarMap, LoweredInstance, SolutionWrap, cli::FacetArgs, load_and_lower};
+
+/// Marker printed before a solution emitted from the interactive session. A
+/// MiniZinc frontend that drives the tool recognizes the marker pair and
+/// renders the enclosed FlatZinc output through the model's output section.
+const SOLUTION_BEGIN: &str = "%%%mzn-sol-begin";
+/// Marker printed after a solution; see [`SOLUTION_BEGIN`].
+const SOLUTION_END: &str = "%%%mzn-sol-end";
 
 /// An interactive facet-exploration session over a single lowered model.
 ///
@@ -37,6 +47,12 @@ struct FacetSession {
 	solver: Solver,
 	/// The full candidate set, indexed by the positions used throughout.
 	candidates: Vec<Candidate>,
+	/// The parsed FlatZinc instance, kept to render a solution's output
+	/// variables for the `solution` command.
+	fzn: Arc<FlatZinc<FznIdent>>,
+	/// Mapping from FlatZinc identifiers to the solver views holding their
+	/// values, used together with `fzn` to render a solution.
+	var_map: FznVarMap,
 	/// The asserted facets, each a `(candidate index, asserted value)` pair.
 	stack: Vec<(usize, bool)>,
 	/// The cached report at each stack depth; `reports[d]` corresponds to the
@@ -83,6 +99,8 @@ pub(crate) fn run(args: &FacetArgs, out: &mut dyn Write) -> Result<(), String> {
 		session.print_weights(&targets, out);
 	} else if args.weights {
 		session.print_weights(&[], out);
+	} else if args.solution {
+		session.print_solution(out);
 	} else if args.list {
 		session.print_facets(out);
 	} else {
@@ -97,7 +115,7 @@ pub(crate) fn run(args: &FacetArgs, out: &mut dyn Write) -> Result<(), String> {
 /// Returns `Ok(None)` when the model is infeasible before any assertion; the
 /// outcome is written to `out` in that case, so the caller can simply stop.
 fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSession>, String> {
-	let (mut solver, candidates) = match load_and_lower(
+	let (mut solver, candidates, fzn, var_map) = match load_and_lower(
 		&args.path,
 		args.int_eager_limit,
 		Lowerer::DEFAULT_RESTART,
@@ -108,13 +126,13 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 			outputln!(out, "%%%mzn-facets: []");
 			return Ok(None);
 		}
-		LoweredInstance::Lowered { solver, meta, .. } => {
+		LoweredInstance::Lowered { fzn, solver, meta } => {
 			let candidates: Vec<Candidate> = meta
 				.facets
 				.into_iter()
 				.map(|(label, view)| Candidate { label, view })
 				.collect();
-			(solver, candidates)
+			(solver, candidates, fzn, meta.names)
 		}
 	};
 
@@ -131,12 +149,17 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 		}));
 	}
 
-	Ok(Some(FacetSession::new(solver, candidates)))
+	Ok(Some(FacetSession::new(solver, candidates, fzn, var_map)))
 }
 
 impl FacetSession {
 	/// Build a session and compute the facets under the empty assumption stack.
-	fn new(mut solver: Solver, candidates: Vec<Candidate>) -> Self {
+	fn new(
+		mut solver: Solver,
+		candidates: Vec<Candidate>,
+		fzn: Arc<FlatZinc<FznIdent>>,
+		var_map: FznVarMap,
+	) -> Self {
 		// The initial classification is the largest one — the full candidate set,
 		// where facets typically dominate — so it uses bundled probing. Every
 		// later step goes through `recompute_facets` over a small, often collapsing
@@ -145,6 +168,8 @@ impl FacetSession {
 		Self {
 			solver,
 			candidates,
+			fzn,
+			var_map,
 			stack: Vec::new(),
 			reports: vec![report],
 		}
@@ -426,6 +451,42 @@ impl FacetSession {
 		outputln!(out, "{} facets.", self.current().facets.len());
 	}
 
+	/// Print a representative solution under the current assumptions, wrapped
+	/// in the MiniZinc solution markers so a frontend can render it through
+	/// the model's output. The solution is whatever the solver finds — *a*
+	/// valid configuration consistent with every assertion so far, not a
+	/// canonical one.
+	///
+	/// The current stack is always feasible (every asserted facet is brave), so
+	/// the solve is expected to succeed; an unexpected interruption (under a
+	/// time limit) or infeasibility is reported instead of a solution.
+	fn print_solution(&mut self, out: &mut dyn Write) {
+		let base = self.base();
+		// Borrow the rendering context out of `self` so the solution callback can
+		// hold it while `self.solver` is borrowed mutably for the solve.
+		let fzn = &self.fzn;
+		let var_map = &self.var_map;
+		let mut printed = false;
+		let status = self.solver.solve_assuming(
+			base.iter().copied(),
+			|sol| {
+				outputln!(out, "{SOLUTION_BEGIN}");
+				output!(out, "{}", SolutionWrap { sol, fzn, var_map });
+				outputln!(out, "{SOLUTION_END}");
+				printed = true;
+			},
+			|_| {},
+		);
+		if !printed {
+			match status {
+				Status::Unsatisfiable => {
+					outputln!(out, "No solution under the current assumptions.");
+				}
+				_ => outputln!(out, "The solution search was interrupted."),
+			}
+		}
+	}
+
 	/// Run the interactive read-eval-print loop until end of input or `quit`.
 	fn run_repl(&mut self, mut input: impl BufRead, out: &mut dyn Write) -> Result<(), String> {
 		outputln!(
@@ -474,6 +535,7 @@ impl FacetSession {
 			}
 			Some("assert") => self.dispatch_assert(tokens, out),
 			Some("why") => self.print_removal(out),
+			Some("solution" | "sol") => self.print_solution(out),
 			Some("quit" | "exit") => return false,
 			Some("help") => print_help(out),
 			Some(other) => {
@@ -613,6 +675,10 @@ fn print_help(out: &mut dyn Write) {
 	outputln!(
 		out,
 		"  why                     explain why the last assertion removed each facet"
+	);
+	outputln!(
+		out,
+		"  solution                print a representative solution for the current assumptions"
 	);
 	outputln!(out, "  withdraw                undo the last assertion");
 	outputln!(out, "  reset                   clear the assumption stack");
@@ -815,6 +881,46 @@ mod tests {
 		let mut out = Vec::new();
 		session.run_repl(Cursor::new("status\n"), &mut out).unwrap();
 		assert!(String::from_utf8(out).unwrap().contains("7 facets."));
+	}
+
+	#[test]
+	fn repl_solution_prints_a_marked_solution() {
+		let mut session = laptop_session();
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new("solution\nquit\n"), &mut out)
+			.unwrap();
+		let out = String::from_utf8(out).unwrap();
+
+		// The solution is wrapped in the MiniZinc markers, with the output
+		// variables in between as a FlatZinc assignment.
+		assert!(out.contains("%%%mzn-sol-begin"), "{out}");
+		assert!(out.contains("%%%mzn-sol-end"), "{out}");
+		let begin = out.find("%%%mzn-sol-begin").unwrap();
+		let end = out.find("%%%mzn-sol-end").unwrap();
+		assert!(begin < end, "markers must be ordered: {out}");
+		// Every output variable is assigned a Boolean value between the markers.
+		for var in ["gpu", "battery", "screen4k", "ssd2tb", "cellular"] {
+			let line = format!("{var} = ");
+			let at = out[begin..end].find(&line);
+			assert!(at.is_some(), "missing assignment for {var}: {out}");
+		}
+	}
+
+	#[test]
+	fn repl_solution_respects_the_current_assumptions() {
+		let mut session = laptop_session();
+		// Asserting the 4K screen forces the whole configuration (doc §12): the
+		// printed solution must reflect the chain screen4k -> gpu -> battery.
+		session.assert(SCREEN4K, true).unwrap();
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new("solution\nquit\n"), &mut out)
+			.unwrap();
+		let out = String::from_utf8(out).unwrap();
+		assert!(out.contains("screen4k = true;"), "{out}");
+		assert!(out.contains("gpu = true;"), "{out}");
+		assert!(out.contains("battery = true;"), "{out}");
 	}
 
 	#[test]
