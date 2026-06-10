@@ -140,8 +140,9 @@ The session keeps one solver instance, so learned clauses are reused across ever
 The available commands are:
 
 - `list` — show the current facets with their indices and labels.
-- `weights [<index>...]` — weigh facets: how many facets asserting each one would remove (see [Weighing facets](#weighing-facets)). With no indices it weighs every current facet; given indices, it weighs only those (each must be a current facet). This is opt-in because it is much more expensive than `list`.
+- `weights [<index>...]` — weigh facets: how many facets asserting each one would remove, in *both* polarities (asserting it `true` versus `false`); see [Weighing facets](#weighing-facets). With no indices it weighs every current facet; given indices, it weighs only those (each must be a current facet). This is opt-in because it is much more expensive than `list`.
 - `assert <index> [true|false]` — assert the chosen polarity of a candidate (the polarity defaults to `true`), then recompute. Only a *current* facet can be asserted, which is what guarantees the model stays satisfiable.
+- `why` — explain the most recent assertion: the facets it removed, grouped by whether each became *cautious* (now true in every solution) or *non-brave* (now false in every solution).
 - `withdraw` — undo the most recent assertion, restoring the previous facets from the cache.
 - `reset` — clear the whole assumption stack.
 - `status` — show the assumption stack and the current facet count.
@@ -154,8 +155,11 @@ The configuration becomes the *unique* solution, so every other facet collapses 
 
 ```text
 facet> assert 2 true
-Asserted [2] screen4k = true: 0 facets remain (7 removed).
+Asserted [2] screen4k = true: 0 facets remain (7 removed: 5 forced true, 2 forced false).
 ```
+
+The summary also reports *why* each facet was removed: a facet leaves the set either because it became **cautious** (now true in every remaining solution — "forced true") or **non-brave** (now false in every remaining solution — "forced false").
+Here five conditions are forced on by the choice and two are ruled out.
 
 Withdrawing that choice and instead asserting the 2 TB SSD spends far less of the budget.
 It only rules out the 4K screen (and therefore the premium bundle); the GPU, the battery, the modem, and the budget-heavy profile all remain open:
@@ -163,7 +167,7 @@ It only rules out the 4K screen (and therefore the premium bundle); the GPU, the
 ```text
 facet> withdraw
 facet> assert 3 true
-Asserted [3] ssd2tb = true: 4 facets remain (3 removed).
+Asserted [3] ssd2tb = true: 4 facets remain (3 removed: 1 forced true, 2 forced false).
 facet> list
 Facets (4):
   [0] gpu
@@ -171,6 +175,15 @@ Facets (4):
   [4] cellular
   [6] budget_heavy
 %%%mzn-facets: [gpu, battery, cellular, budget_heavy]
+```
+
+The `why` command spells out that breakdown for the most recent assertion, naming the facets in each group:
+
+```text
+facet> why
+Most recent assertion: [3] ssd2tb = true (3 facets removed).
+  now forced true (cautious): [3] ssd2tb
+  now forced false (non-brave): [2] screen4k, [5] premium
 ```
 
 The difference between "7 facets removed" and "3 facets removed" is the "how much does this choice cost me" signal that makes the exploration useful.
@@ -181,31 +194,35 @@ The difference between "7 facets removed" and "3 facets removed" is the "how muc
 The **weight** of a facet answers the same question *before* you choose: it is how many facets asserting that facet would remove, `|facets now| − |facets after asserting it|`.
 A weight is always at least one, because asserting a facet always removes at least that facet itself, and a high weight marks a choice that collapses many others at once.
 
+Each facet is weighed in *both* polarities, because asserting a facet and asserting its negation can remove very different amounts of freedom.
+
 Weighing is opt-in because it is expensive.
-Each weight costs a full recomputation of the facets under the assertion, so weighing the whole set costs up to one recomputation per facet — quadratically many probes in the worst case — whereas `list` computes the facets just once.
+Each weight costs a full recomputation of the facets under the assertion, and both polarities are weighed, so weighing the whole set costs up to two recomputations per facet — quadratically many probes in the worst case — whereas `list` computes the facets just once.
 Reach for it when you want to compare choices, not on every step.
 
-The non-interactive `--weights` flag weighs every facet, prints them sorted with the most restrictive first, and exits:
+The non-interactive `--weights` flag weighs every facet, prints them sorted with the most restrictive (by its `true` polarity) first, and exits:
 
 ```sh
 huub facet --weights laptop_config.fzn.json
 ```
 
 ```text
-Facet weights (7 facets, up to 49 probes; weight = facets removed):
-    7  [2] screen4k
-    7  [5] premium
-    4  [4] cellular
-    4  [6] budget_heavy
-    3  [3] ssd2tb
-    2  [0] gpu
-    1  [1] battery
-%%%mzn-facet-weights: [screen4k=7, premium=7, cellular=4, budget_heavy=4, ssd2tb=3, gpu=2, battery=1]
+Facet weights (7 facets, up to 98 probes; weight = facets removed):
+  true  false  facet
+     7      2  [2] screen4k
+     7      2  [5] premium
+     4      1  [4] cellular
+     4      3  [6] budget_heavy
+     3      1  [3] ssd2tb
+     2      4  [0] gpu
+     1      5  [1] battery
+%%%mzn-facet-weights: [screen4k=7/2, premium=7/2, cellular=4/1, budget_heavy=4/3, ssd2tb=3/1, gpu=2/4, battery=1/5]
 ```
 
 The interactive `weights` command does the same for the current stack depth.
-The 4K screen and the `premium` profile both weigh 7: asserting either one forces the whole configuration, so every other facet collapses.
-The 2 TB SSD weighs only 3, and the large battery weighs just 1 — taking it rules out nothing else.
+The two columns are the facets removed by asserting the candidate `true` and `false` respectively.
+Asserting the 4K screen `true` forces the whole configuration (weight 7), but asserting it `false` only rules out the premium bundle (weight 2).
+The large battery is the mirror image: asserting it `true` rules out nothing else (weight 1), but asserting it `false` cascades through the implication chain — no battery means no GPU, hence no 4K screen, no premium bundle, and too little spent to be budget-heavy (weight 5).
 
 ### Weighing only a few candidates
 
@@ -218,20 +235,19 @@ huub facet --weigh gpu --weigh ssd2tb laptop_config.fzn.json
 ```
 
 ```text
-Facet weights (2 facets, up to 14 probes; weight = facets removed):
-    3  [3] ssd2tb
-    2  [0] gpu
-%%%mzn-facet-weights: [ssd2tb=3, gpu=2]
+Facet weights (2 facets, up to 28 probes; weight = facets removed):
+  true  false  facet
+     3      1  [3] ssd2tb
+     2      4  [0] gpu
+%%%mzn-facet-weights: [ssd2tb=3/1, gpu=2/4]
 ```
 
 Each candidate you name must be a current facet, the same requirement as `assert`.
 This is the same contrast as before, but now you can see it *without* having to assert and withdraw each candidate in turn.
-
-The weight is reported for the candidate's `true` polarity, matching the default polarity of `assert`.
-A facet and its negation are both facets, but the freedom each polarity removes can differ, so the weight of asserting `false` may differ from the weight shown.
+The GPU again shows the asymmetry: weight 2 asserted `true`, but weight 4 asserted `false`.
 
 If a weight's recomputation is interrupted by `--time-limit`, the weight is reported as `?` rather than guessed, the same honesty as an undetermined class.
-The machine-readable `%%%mzn-facet-weights` line mirrors `%%%mzn-facets`, pairing each facet label with its weight (or `?`).
+The machine-readable `%%%mzn-facet-weights` line mirrors `%%%mzn-facets`, pairing each facet label with its two weights as `true/false` (either of which may be `?`).
 
 ## Preset assertions
 
@@ -293,4 +309,5 @@ It pays off when facets dominate the candidate set; the incremental step below s
 After asserting a facet, [`recompute_facets`](https://docs.rs/huub/latest/huub/facet/fn.recompute_facets.html) reuses the previous report and, by monotonicity, only re-examines the candidates that were facets before — far fewer probes than a full recomputation.
 
 The weights are exposed as [`weigh_facets`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facets.html), which takes a report and returns a [`Weight`](https://docs.rs/huub/latest/huub/facet/enum.Weight.html) for each of its facets, and [`weigh_facet`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facet.html) for weighing a single facet of interest.
+Both take a `value: bool` selecting the polarity to weigh — `true` for asserting the facet, `false` for asserting its negation — so a caller can ask for either or, like the `weights` command, both.
 They are kept separate from [`compute_facets`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets.html) precisely so that the common case stays cheap and only callers that want weights pay for them.

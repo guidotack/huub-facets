@@ -362,10 +362,10 @@ pub fn recompute_facets(
 /// [`Weight`]; a facet whose recomputation is interrupted is reported
 /// [`Weight::Unknown`] rather than guessed.
 ///
-/// Only the *true* (asserted) polarity is weighed, matching the interactive
-/// tool's `assert` default. A facet is symmetric, but the freedom its two
-/// polarities remove is not; weighing the negation instead is a matter of
-/// extending `base` with `!candidates[i].view`.
+/// `value` selects the polarity to weigh: `true` weighs asserting each facet,
+/// matching the interactive tool's `assert` default, and `false` weighs
+/// asserting its negation. A facet is symmetric, but the freedom its two
+/// polarities remove is not, so the two weights can differ.
 ///
 /// ```
 /// # extern crate huub;
@@ -390,7 +390,8 @@ pub fn recompute_facets(
 /// ];
 ///
 /// let report = compute_facets(&mut solver, &candidates, &[]);
-/// for (i, weight) in weigh_facets(&mut solver, &candidates, &[], &report) {
+/// // Weigh asserting each facet true; pass `false` to weigh its negation.
+/// for (i, weight) in weigh_facets(&mut solver, &candidates, &[], &report, true) {
 /// 	match weight {
 /// 		Weight::Exact(removed) => {
 /// 			println!(
@@ -407,11 +408,12 @@ pub fn weigh_facets(
 	candidates: &[Candidate],
 	base: &[View<bool>],
 	report: &FacetReport,
+	value: bool,
 ) -> Vec<(usize, Weight)> {
 	report
 		.facets
 		.iter()
-		.map(|&i| (i, weigh_facet(slv, candidates, base, report, i)))
+		.map(|&i| (i, weigh_facet(slv, candidates, base, report, i, value)))
 		.collect()
 }
 
@@ -421,9 +423,9 @@ pub fn weigh_facets(
 /// This is the per-facet primitive behind [`weigh_facets`]; call it directly to
 /// weigh only a few candidates of interest without paying for the whole set
 /// (each facet costs one [`recompute_facets`]). The same conventions apply:
-/// only the true polarity is weighed, `base` must be the assumptions under
-/// which `report` was computed, and an interrupted recomputation yields
-/// [`Weight::Unknown`].
+/// `value` selects the polarity to assert (`true` for the facet, `false` for
+/// its negation), `base` must be the assumptions under which `report` was
+/// computed, and an interrupted recomputation yields [`Weight::Unknown`].
 ///
 /// `index` must be a facet in `report` (a position listed in
 /// [`report.facets`](FacetReport::facets)); the weight of a forced or absent
@@ -445,9 +447,13 @@ pub fn weigh_facets(
 /// }];
 ///
 /// let report = compute_facets(&mut solver, &candidates, &[]);
-/// // A free Boolean is a facet; asserting it removes only itself.
+/// // A free Boolean is a facet; asserting it either way removes only itself.
 /// assert_eq!(
-/// 	weigh_facet(&mut solver, &candidates, &[], &report, 0),
+/// 	weigh_facet(&mut solver, &candidates, &[], &report, 0, true),
+/// 	Weight::Exact(1)
+/// );
+/// assert_eq!(
+/// 	weigh_facet(&mut solver, &candidates, &[], &report, 0, false),
 /// 	Weight::Exact(1)
 /// );
 /// ```
@@ -457,14 +463,20 @@ pub fn weigh_facet(
 	base: &[View<bool>],
 	report: &FacetReport,
 	index: usize,
+	value: bool,
 ) -> Weight {
 	debug_assert!(
 		report.facets.contains(&index),
 		"weigh_facet requires a current facet"
 	);
+	let literal = if value {
+		candidates[index].view
+	} else {
+		!candidates[index].view
+	};
 	let mut extended = Vec::with_capacity(base.len() + 1);
 	extended.extend_from_slice(base);
-	extended.push(candidates[index].view);
+	extended.push(literal);
 	let child = recompute_facets(slv, candidates, &extended, report);
 	weight_of(report, &child)
 }
@@ -811,8 +823,8 @@ mod tests {
 			.collect()
 	}
 
-	/// Reference weigher: assert each facet's true polarity and recount the
-	/// facets from scratch with a full [`compute_facets`]. The incremental
+	/// Reference weigher: assert each facet in the given polarity and recount
+	/// the facets from scratch with a full [`compute_facets`]. The incremental
 	/// [`weigh_facets`] must agree with this on models that solve to
 	/// completion.
 	fn brute_force_weights(
@@ -820,13 +832,19 @@ mod tests {
 		candidates: &[Candidate],
 		base: &[View<bool>],
 		report: &FacetReport,
+		value: bool,
 	) -> Vec<(usize, Weight)> {
 		report
 			.facets
 			.iter()
 			.map(|&i| {
+				let literal = if value {
+					candidates[i].view
+				} else {
+					!candidates[i].view
+				};
 				let mut extended = base.to_vec();
-				extended.push(candidates[i].view);
+				extended.push(literal);
 				let child = compute_facets(slv, candidates, &extended);
 				(i, Weight::Exact(report.facets.len() - child.facets.len()))
 			})
@@ -1203,7 +1221,7 @@ mod tests {
 		let report = compute_facets(&mut slv, &candidates, &[]);
 		assert_eq!(report.facets, vec![0, 1, 2]);
 
-		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report, true);
 		assert_eq!(
 			weights,
 			vec![
@@ -1214,7 +1232,63 @@ mod tests {
 		);
 		assert_eq!(
 			weights,
-			brute_force_weights(&mut slv, &candidates, &[], &report)
+			brute_force_weights(&mut slv, &candidates, &[], &report, true)
+		);
+	}
+
+	/// The two polarities of a facet remove different amounts of freedom. Along
+	/// `a -> b -> c`, asserting the *true* polarity forces the earlier links
+	/// (weights 3, 2, 1), while asserting the *false* polarity forces the later
+	/// links (weights 1, 2, 3) — the mirror image. Both must match the
+	/// from-scratch reference.
+	#[test]
+	fn weights_differ_by_polarity_on_the_chain() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(report.facets, vec![0, 1, 2]);
+
+		let asserting_true = weigh_facets(&mut slv, &candidates, &[], &report, true);
+		assert_eq!(
+			asserting_true,
+			vec![
+				(0, Weight::Exact(3)),
+				(1, Weight::Exact(2)),
+				(2, Weight::Exact(1)),
+			]
+		);
+		assert_eq!(
+			asserting_true,
+			brute_force_weights(&mut slv, &candidates, &[], &report, true)
+		);
+
+		let asserting_false = weigh_facets(&mut slv, &candidates, &[], &report, false);
+		assert_eq!(
+			asserting_false,
+			vec![
+				(0, Weight::Exact(1)),
+				(1, Weight::Exact(2)),
+				(2, Weight::Exact(3)),
+			]
+		);
+		assert_eq!(
+			asserting_false,
+			brute_force_weights(&mut slv, &candidates, &[], &report, false)
 		);
 	}
 
@@ -1241,10 +1315,10 @@ mod tests {
 		];
 
 		let report = compute_facets(&mut slv, &candidates, &[]);
-		let bulk = weigh_facets(&mut slv, &candidates, &[], &report);
+		let bulk = weigh_facets(&mut slv, &candidates, &[], &report, true);
 		// Weighing just the middle facet reproduces its bulk weight (2) without
 		// touching the others.
-		let single = weigh_facet(&mut slv, &candidates, &[], &report, 1);
+		let single = weigh_facet(&mut slv, &candidates, &[], &report, 1, true);
 		assert_eq!(single, Weight::Exact(2));
 		assert_eq!(
 			Some((1, single)),
@@ -1281,11 +1355,11 @@ mod tests {
 		let report = compute_facets(&mut slv, &candidates, &base);
 		assert_eq!(report.facets, vec![0, 1]);
 
-		let weights = weigh_facets(&mut slv, &candidates, &base, &report);
+		let weights = weigh_facets(&mut slv, &candidates, &base, &report, true);
 		assert_eq!(weights, vec![(0, Weight::Exact(2)), (1, Weight::Exact(1))]);
 		assert_eq!(
 			weights,
-			brute_force_weights(&mut slv, &candidates, &base, &report)
+			brute_force_weights(&mut slv, &candidates, &base, &report, true)
 		);
 	}
 
@@ -1315,11 +1389,11 @@ mod tests {
 
 		let report = compute_facets(&mut slv, &candidates, &[]);
 		assert_eq!(report.facets, vec![0, 1, 2]);
-		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report, true);
 		assert!(weights.iter().all(|&(_, w)| w == Weight::Exact(3)));
 		assert_eq!(
 			weights,
-			brute_force_weights(&mut slv, &candidates, &[], &report)
+			brute_force_weights(&mut slv, &candidates, &[], &report, true)
 		);
 	}
 
@@ -1342,7 +1416,7 @@ mod tests {
 
 		let report = compute_facets(&mut slv, &candidates, &[]);
 		assert_eq!(report.facets, vec![0, 1, 2, 3]);
-		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report, true);
 		assert!(weights.iter().all(|&(_, w)| w == Weight::Exact(1)));
 	}
 
@@ -1370,7 +1444,7 @@ mod tests {
 		assert_eq!(report.facets, vec![0, 1, 2]);
 
 		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
-		let weights = weigh_facets(&mut slv, &candidates, &[], &report);
+		let weights = weigh_facets(&mut slv, &candidates, &[], &report, true);
 		assert_eq!(
 			weights.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
 			vec![0, 1, 2]
