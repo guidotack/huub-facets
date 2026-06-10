@@ -197,6 +197,8 @@ pub enum ConstraintIdent {
 	DisjuctiveStrict,
 	/// "huub_facet"
 	Facet,
+	/// "huub_facet_chain"
+	FacetChain,
 	/// "int_abs"
 	IntAbs,
 	/// "int_abs"
@@ -336,6 +338,9 @@ pub struct FlatZincModelMeta {
 	/// the union of all constraints de-duplicated by resolved view so that each
 	/// candidate is probed exactly once (the first label encountered wins).
 	pub facets: Vec<(String, View<bool>)>,
+	/// Facet chains collected from `huub_facet_chain` constraints, in the order
+	/// they appeared in the FlatZinc instance.
+	pub facet_chains: Vec<FacetChain<View<bool>>>,
 }
 
 /// Metadata produced when building a solver from a FlatZinc instance.
@@ -360,6 +365,32 @@ pub struct FlatZincSolverMeta {
 	/// See [`FlatZincModelMeta::facets`] for the semantics of the label and the
 	/// de-duplication of the candidate set.
 	pub facets: Vec<(String, solver::View<bool>)>,
+	/// Facet chains collected from `huub_facet_chain` constraints, lowered to
+	/// solver-level Boolean views.
+	///
+	/// See [`FlatZincModelMeta::facet_chains`] for the semantics.
+	pub facet_chains: Vec<FacetChain<solver::View<bool>>>,
+}
+
+/// A facet chain collected from a `huub_facet_chain` constraint: the threshold
+/// encoding of an integer quantity, where rung `k` reifies `q <= base + k` and,
+/// in every solution, rung `k` implies rung `k + 1`.
+///
+/// Generic over the view type so the same shape serves both the model-level
+/// ([`FlatZincModelMeta::facet_chains`]) and solver-level
+/// ([`FlatZincSolverMeta::facet_chains`]) representations. The facet engine
+/// resolves it into the band of threshold values whose rungs are facets; see
+/// [`huub::facet::Chain`](crate::facet::Chain).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct FacetChain<V> {
+	/// A human-readable label for the encoded quantity (the FlatZinc identifier
+	/// of the integer variable).
+	pub label: String,
+	/// The threshold of rung `0`: rung `k` reifies `q <= base + k`.
+	pub base: IntVal,
+	/// The chain rungs in ascending order; `rungs[k]` reifies `q <= base + k`.
+	pub rungs: Vec<V>,
 }
 
 /// Statistical information about the extraction process that creates a
@@ -417,6 +448,9 @@ pub(crate) struct FznModelBuilder<'a> {
 	/// in which they were encountered in the FlatZinc instance. The candidate
 	/// set is de-duplicated by resolved view in [`FznModelBuilder::finalize`].
 	facets: Vec<(String, View<bool>)>,
+	/// Facet chains collected from `huub_facet_chain` constraints, in the order
+	/// they were encountered in the FlatZinc instance.
+	facet_chains: Vec<FacetChain<View<bool>>>,
 }
 
 /// Trait that extends [`FlatZinc`] with Huub-specific functionality.
@@ -583,6 +617,7 @@ impl ConstraintIdent {
 			Self::DiffnKInt { strict: true } => "huub_diffn_k_int",
 			Self::DisjuctiveStrict => "huub_disjunctive_strict",
 			Self::Facet => "huub_facet",
+			Self::FacetChain => "huub_facet_chain",
 			Self::IntAbs => "int_abs",
 			Self::IntDiv => "int_div",
 			Self::IntEq => "int_eq",
@@ -655,6 +690,7 @@ impl TryFrom<&str> for ConstraintIdent {
 			"huub_diffn_nonstrict_int" => Ok(Self::DiffnInt { strict: false }),
 			"huub_disjunctive_strict" => Ok(Self::DisjuctiveStrict),
 			"huub_facet" => Ok(Self::Facet),
+			"huub_facet_chain" => Ok(Self::FacetChain),
 			"huub_regular" => Ok(Self::Regular),
 			"huub_seq_precede_chain_int" => Ok(Self::SeqPrecedeChainInt),
 			"huub_subcircuit" => Ok(Self::Subcircuit),
@@ -1475,6 +1511,22 @@ impl<'a> FznModelBuilder<'a> {
 				seen.insert(view).then_some((label, view))
 			})
 			.collect();
+		// Resolve each chain rung's alias for the same reason, so a rung unified
+		// by a later constraint still tracks the right Boolean. Rungs are not
+		// de-duplicated: a chain is an ordered group, not a candidate set.
+		let facet_chains = self
+			.facet_chains
+			.into_iter()
+			.map(|chain| FacetChain {
+				label: chain.label,
+				base: chain.base,
+				rungs: chain
+					.rungs
+					.into_iter()
+					.map(|view| view.resolve_alias(&self.prb).into_inner())
+					.collect(),
+			})
+			.collect();
 		Ok((
 			self.prb,
 			FlatZincModelMeta {
@@ -1484,6 +1536,7 @@ impl<'a> FznModelBuilder<'a> {
 				goal,
 				assumptions: self.assumptions,
 				facets,
+				facet_chains,
 			},
 		))
 	}
@@ -1614,6 +1667,7 @@ impl<'a> FznModelBuilder<'a> {
 			stats: FlatZincStatistics::default(),
 			assumptions: Vec::new(),
 			facets: Vec::new(),
+			facet_chains: Vec::new(),
 		}
 	}
 
@@ -1826,6 +1880,33 @@ impl<'a> FznModelBuilder<'a> {
 						let view = self.lit_bool(l)?;
 						self.facets.push((label, view));
 					}
+				}
+				ConstraintIdent::FacetChain => {
+					let [x, offset, arr] = c.args.as_slice() else {
+						return num_args_err(3);
+					};
+					// The encoded quantity is an integer variable; its FlatZinc
+					// identifier is the chain's human-readable label.
+					let Argument::Literal(Literal::Variable(var)) = x else {
+						return Err(FlatZincError::InvalidArgumentType {
+							expected: "integer variable",
+							found: format!("{x:?}"),
+						});
+					};
+					let label = var.name.clone();
+					// `base` is the threshold of rung 0; rung `k` reifies
+					// `q <= base + k`. It comes from the generating annotation as a
+					// parameter, so the engine can report the band in value terms.
+					let base = self.arg_par_int(offset)?;
+					// The rungs are fully reified Booleans in ascending threshold
+					// order. As with `huub_facet`, the constraint is the "use" that
+					// keeps them alive through flattening.
+					let arr = self.arg_array(arr)?;
+					let mut rungs = Vec::with_capacity(arr.len());
+					for l in arr {
+						rungs.push(self.lit_bool(l)?);
+					}
+					self.facet_chains.push(FacetChain { label, base, rungs });
 				}
 				ConstraintIdent::Bool2Int => {
 					let [b, i] = c.args.as_slice() else {
@@ -2577,6 +2658,36 @@ mod tests {
 		}
 	}
 
+	/// Build an integer decision variable with the given name and `lb..=ub`
+	/// domain.
+	fn int_var(name: &str, lb: i64, ub: i64) -> Arc<Variable<FznIdent>> {
+		Arc::new(Variable {
+			name: name.to_owned(),
+			ty: Type::Int(Some((lb..=ub).into())),
+			ann: Vec::new(),
+			defined: false,
+			introduced: false,
+		})
+	}
+
+	/// Build a `huub_facet_chain(x, offset, rung)` constraint.
+	fn facet_chain_constraint(
+		x: &Arc<Variable<FznIdent>>,
+		offset: i64,
+		rungs: Vec<Literal<FznIdent>>,
+	) -> Constraint<FznIdent> {
+		Constraint {
+			id: FznIdent::from("huub_facet_chain"),
+			args: vec![
+				Argument::Literal(Literal::Variable(Arc::clone(x))),
+				Argument::Literal(Literal::Int(offset)),
+				Argument::Array(rungs),
+			],
+			defines: None,
+			ann: Vec::new(),
+		}
+	}
+
 	/// Assemble a satisfaction [`FlatZinc`] instance from the given variables
 	/// and constraints. Arrays and output are left empty, as the facet
 	/// front-end uses neither.
@@ -2730,6 +2841,46 @@ mod tests {
 			ConstraintIdent::try_from("huub_facet"),
 			Ok(ConstraintIdent::Facet)
 		);
+	}
+
+	#[test]
+	fn constraint_ident_facet_chain_roundtrips() {
+		assert_eq!(ConstraintIdent::FacetChain.to_string(), "huub_facet_chain");
+		assert_eq!(
+			ConstraintIdent::try_from("huub_facet_chain"),
+			Ok(ConstraintIdent::FacetChain)
+		);
+	}
+
+	#[test]
+	fn facet_chain_handler_records_the_chain() {
+		// `huub_facet_chain(viol, 0, [r0, r1, r2])` records one chain: the label
+		// of the encoded quantity, the base offset, and the rungs in order.
+		let viol = int_var("viol", 0, 2);
+		let (r0, r1, r2) = (bool_var("r0"), bool_var("r1"), bool_var("r2"));
+		let fzn = instance(
+			vec![
+				Arc::clone(&viol),
+				Arc::clone(&r0),
+				Arc::clone(&r1),
+				Arc::clone(&r2),
+			],
+			vec![facet_chain_constraint(
+				&viol,
+				0,
+				vec![
+					Literal::Variable(r0),
+					Literal::Variable(r1),
+					Literal::Variable(r2),
+				],
+			)],
+		);
+		let (_, meta) = fzn.lower().to_model().expect("lowering succeeds");
+		assert_eq!(meta.facet_chains.len(), 1);
+		let chain = &meta.facet_chains[0];
+		assert_eq!(chain.label, "viol");
+		assert_eq!(chain.base, 0);
+		assert_eq!(chain.rungs.len(), 3);
 	}
 
 	#[test]
