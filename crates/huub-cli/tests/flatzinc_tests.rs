@@ -167,8 +167,9 @@ mod tests {
 		drop(cli);
 		let out = String::from_utf8(out).expect("solver produced non-UTF-8 output");
 
-		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7"), "{out}");
-		assert!(out.contains("ssd2tb=3"), "{out}");
+		// Each facet is weighed in both polarities (asserting true / false).
+		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7/2"), "{out}");
+		assert!(out.contains("ssd2tb=3/1"), "{out}");
 	}
 
 	/// `huub facet --weigh gpu --weigh ssd2tb` weighs only the two named
@@ -194,7 +195,7 @@ mod tests {
 		let out = String::from_utf8(out).expect("solver produced non-UTF-8 output");
 
 		assert!(
-			out.contains("%%%mzn-facet-weights: [ssd2tb=3, gpu=2]"),
+			out.contains("%%%mzn-facet-weights: [ssd2tb=3/1, gpu=2/4]"),
 			"{out}"
 		);
 		assert!(!out.contains("screen4k"), "{out}");

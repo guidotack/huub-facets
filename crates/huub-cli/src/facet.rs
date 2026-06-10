@@ -16,7 +16,8 @@ use std::{
 
 use huub::{
 	facet::{
-		Candidate, FacetReport, Weight, compute_facets_bundled, recompute_facets, weigh_facet,
+		Candidate, Class, FacetReport, Weight, compute_facets_bundled, recompute_facets,
+		weigh_facet,
 	},
 	lower::Lowerer,
 	solver::{Solver, TerminationSignal, View},
@@ -42,6 +43,29 @@ struct FacetSession {
 	/// first `d` entries of `stack`. Always holds at least the empty-stack
 	/// report, so `reports.last()` is the current report.
 	reports: Vec<FacetReport>,
+}
+
+/// The facets an assertion removed, partitioned by *why* each one left the set.
+///
+/// A facet stops being a facet for one of two definite reasons — it becomes
+/// cautious (true in every remaining solution) or non-brave (false in every
+/// remaining solution) — or, under a time limit, because its re-probe was
+/// interrupted and the reason is genuinely unknown.
+#[derive(Default)]
+struct RemovalBreakdown {
+	/// Facets now true in every remaining solution (a backbone literal).
+	cautious: Vec<usize>,
+	/// Facets now false in every remaining solution.
+	non_brave: Vec<usize>,
+	/// Facets a time-limited re-probe could not decide.
+	undetermined: Vec<usize>,
+}
+
+impl RemovalBreakdown {
+	/// The total number of facets removed.
+	fn total(&self) -> usize {
+		self.cautious.len() + self.non_brave.len() + self.undetermined.len()
+	}
 }
 
 /// Run the `facet` subcommand: load the model, apply any preset assertions, and
@@ -186,6 +210,46 @@ impl FacetSession {
 		self.reports.truncate(1);
 	}
 
+	/// The report one level shallower than the current one — the facets that
+	/// held before the most recent assertion — or `None` at the empty stack.
+	fn parent_report(&self) -> Option<&FacetReport> {
+		let len = self.reports.len();
+		(len >= 2).then(|| &self.reports[len - 2])
+	}
+
+	/// Partition the facets the most recent assertion removed by *why* each one
+	/// left the facet set, comparing the report before the assertion to the
+	/// current one. Returns `None` at the empty stack, where nothing was
+	/// removed.
+	///
+	/// The information is read straight from the classification — a removed
+	/// facet is now `ForcedTrue` (cautious, true everywhere), `ForcedFalse`
+	/// (non-brave, false everywhere), or `Undetermined` (an interrupted
+	/// re-probe) — so it costs no extra solving.
+	fn removal_breakdown(&self) -> Option<RemovalBreakdown> {
+		let parent = self.parent_report()?;
+		let current = self.current();
+		let mut breakdown = RemovalBreakdown::default();
+		for &i in &parent.facets {
+			if current.facets.contains(&i) {
+				continue; // Still a facet under the new stack.
+			}
+			// `classes` is in candidate order, so `classes[i]` is candidate `i`.
+			debug_assert_eq!(
+				current.classes[i].0, i,
+				"classes must be in candidate order"
+			);
+			match current.classes[i].1 {
+				Class::ForcedTrue => breakdown.cautious.push(i),
+				Class::ForcedFalse => breakdown.non_brave.push(i),
+				// An interrupted re-probe leaves the removal reason genuinely
+				// unknown; `Facet` cannot occur here (it would still be a facet).
+				Class::Facet | Class::Undetermined => breakdown.undetermined.push(i),
+			}
+		}
+		Some(breakdown)
+	}
+
 	/// Apply a preset assertion of the form `LABEL`, `LABEL=true`, or
 	/// `LABEL=false` (a bare `LABEL` asserts true).
 	fn apply_preset(&mut self, preset: &str, out: &mut dyn Write) -> Result<(), String> {
@@ -196,13 +260,15 @@ impl FacetSession {
 		let index = self
 			.index_of(label)
 			.ok_or_else(|| format!("no candidate labelled “{label}”"))?;
-		let before = self.current().facets.len();
 		self.assert(index, value)?;
 		let after = self.current().facets.len();
+		let breakdown = self
+			.removal_breakdown()
+			.expect("an assertion always leaves a parent report");
 		outputln!(
 			out,
-			"Asserted {label} = {value}: {after} facets remain ({} removed).",
-			before - after
+			"Asserted {label} = {value}: {after} facets remain ({}).",
+			describe_removal(&breakdown)
 		);
 		Ok(())
 	}
@@ -254,10 +320,12 @@ impl FacetSession {
 	/// Weigh the facets in `which` (or every current facet when `which` is
 	/// empty) and print the result: a human-readable listing sorted by weight
 	/// (most restrictive first) followed by a machine-readable
-	/// `%%%mzn-facet-weights` line. Weighing costs one recomputation per
-	/// facet, so it is only run on explicit request (`--weights`/`--weigh` or
-	/// the `weights` command), and weighing a chosen subset is the cheaper way
-	/// to compare a few candidates.
+	/// `%%%mzn-facet-weights` line. Each facet is weighed in *both* polarities,
+	/// since asserting a facet and asserting its negation can remove different
+	/// amounts of freedom. Weighing costs one recomputation per facet per
+	/// polarity, so it is only run on explicit request (`--weights`/`--weigh`
+	/// or the `weights` command), and weighing a chosen subset is the cheaper
+	/// way to compare a few candidates.
 	///
 	/// Every index in `which` must be a current facet; callers validate this
 	/// (`resolve_facet_labels` or the REPL handler) before calling.
@@ -279,42 +347,59 @@ impl FacetSession {
 		} else {
 			which.to_vec()
 		};
-		let mut weights: Vec<(usize, Weight)> = targets
+		let mut weights: Vec<(usize, Weight, Weight)> = targets
 			.iter()
 			.map(|&index| {
-				(
+				let assert_true = weigh_facet(
+					&mut self.solver,
+					&self.candidates,
+					&base,
+					&report,
 					index,
-					weigh_facet(&mut self.solver, &self.candidates, &base, &report, index),
-				)
+					true,
+				);
+				let assert_false = weigh_facet(
+					&mut self.solver,
+					&self.candidates,
+					&base,
+					&report,
+					index,
+					false,
+				);
+				(index, assert_true, assert_false)
 			})
 			.collect();
-		// Most restrictive first; ties and unknown weights fall back to candidate
-		// order so the output is reproducible.
-		weights.sort_by(|&(ai, aw), &(bi, bw)| {
-			weight_rank(bw).cmp(&weight_rank(aw)).then(ai.cmp(&bi))
+		// Most restrictive first, ranked by the true-polarity weight (matching the
+		// `assert` default); ties and unknown weights fall back to candidate order
+		// so the output is reproducible.
+		weights.sort_by(|&(ai, at, _), &(bi, bt, _)| {
+			weight_rank(bt).cmp(&weight_rank(at)).then(ai.cmp(&bi))
 		});
 
 		let count = weights.len();
 		outputln!(
 			out,
 			"Facet weights ({count} facets, up to {} probes; weight = facets removed):",
-			count * report.facets.len()
+			2 * count * report.facets.len()
 		);
-		for &(index, weight) in &weights {
+		outputln!(out, "  true  false  facet");
+		for &(index, assert_true, assert_false) in &weights {
 			outputln!(
 				out,
-				"  {:>3}  [{index}] {}",
-				weight_display(weight),
+				"  {:>4}  {:>5}  [{index}] {}",
+				weight_display(assert_true),
+				weight_display(assert_false),
 				self.candidates[index].label
 			);
 		}
 		let entries: Vec<String> = weights
 			.iter()
-			.map(|&(index, weight)| {
+			.map(|&(index, assert_true, assert_false)| {
 				format!(
-					"{}={}",
+					"{}={}/{}",
 					self.candidates[index].label,
-					weight_display(weight)
+					weight_display(assert_true),
+					weight_display(assert_false)
 				)
 			})
 			.collect();
@@ -388,6 +473,7 @@ impl FacetSession {
 				self.print_status(out);
 			}
 			Some("assert") => self.dispatch_assert(tokens, out),
+			Some("why") => self.print_removal(out),
 			Some("quit" | "exit") => return false,
 			Some("help") => print_help(out),
 			Some(other) => {
@@ -448,19 +534,58 @@ impl FacetSession {
 				}
 			},
 		};
-		let before = self.current().facets.len();
 		match self.assert(index, value) {
 			Ok(()) => {
 				let after = self.current().facets.len();
+				let breakdown = self
+					.removal_breakdown()
+					.expect("an assertion always leaves a parent report");
 				outputln!(
 					out,
-					"Asserted [{index}] {} = {value}: {after} facets remain ({} removed).",
+					"Asserted [{index}] {} = {value}: {after} facets remain ({}).",
 					self.candidates[index].label,
-					before - after
+					describe_removal(&breakdown)
 				);
 			}
 			Err(err) => outputln!(out, "{err}"),
 		}
+	}
+
+	/// Explain the most recent assertion: the facets it removed, grouped by why
+	/// each one left the set (now cautious, now non-brave, or undetermined).
+	fn print_removal(&self, out: &mut dyn Write) {
+		let (Some(&(index, value)), Some(breakdown)) =
+			(self.stack.last(), self.removal_breakdown())
+		else {
+			outputln!(out, "No assertion to explain; the stack is empty.");
+			return;
+		};
+		outputln!(
+			out,
+			"Most recent assertion: [{index}] {} = {value} ({} facets removed).",
+			self.candidates[index].label,
+			breakdown.total()
+		);
+		self.print_removed_group(out, "now forced true (cautious)", &breakdown.cautious);
+		self.print_removed_group(out, "now forced false (non-brave)", &breakdown.non_brave);
+		self.print_removed_group(
+			out,
+			"undetermined (probe interrupted)",
+			&breakdown.undetermined,
+		);
+	}
+
+	/// Print one reason group of removed facets, with their labels, when it is
+	/// non-empty.
+	fn print_removed_group(&self, out: &mut dyn Write, reason: &str, indices: &[usize]) {
+		if indices.is_empty() {
+			return;
+		}
+		let labels: Vec<String> = indices
+			.iter()
+			.map(|&i| format!("[{i}] {}", self.candidates[i].label))
+			.collect();
+		outputln!(out, "  {reason}: {}", labels.join(", "));
 	}
 }
 
@@ -479,11 +604,15 @@ fn print_help(out: &mut dyn Write) {
 	outputln!(out, "  list                    show the current facets");
 	outputln!(
 		out,
-		"  weights [<index>...]    weigh all facets, or only the listed ones (slow)"
+		"  weights [<index>...]    weigh all facets, or only the listed ones, in both polarities (slow)"
 	);
 	outputln!(
 		out,
 		"  assert <index> [bool]   assert a facet (default true) and recompute"
+	);
+	outputln!(
+		out,
+		"  why                     explain why the last assertion removed each facet"
 	);
 	outputln!(out, "  withdraw                undo the last assertion");
 	outputln!(out, "  reset                   clear the assumption stack");
@@ -493,6 +622,27 @@ fn print_help(out: &mut dyn Write) {
 	);
 	outputln!(out, "  help                    show this message");
 	outputln!(out, "  quit                    leave the session");
+}
+
+/// Summarize a removal breakdown as a parenthetical body like
+/// "3 removed: 1 forced true, 2 forced false", listing only the non-empty
+/// reasons. The total always matches the drop in the facet count.
+fn describe_removal(breakdown: &RemovalBreakdown) -> String {
+	let mut parts = Vec::new();
+	if !breakdown.cautious.is_empty() {
+		parts.push(format!("{} forced true", breakdown.cautious.len()));
+	}
+	if !breakdown.non_brave.is_empty() {
+		parts.push(format!("{} forced false", breakdown.non_brave.len()));
+	}
+	if !breakdown.undetermined.is_empty() {
+		parts.push(format!("{} undetermined", breakdown.undetermined.len()));
+	}
+	if parts.is_empty() {
+		format!("{} removed", breakdown.total())
+	} else {
+		format!("{} removed: {}", breakdown.total(), parts.join(", "))
+	}
 }
 
 /// Render a [`Weight`] for display, as its number or `?` when unknown.
@@ -604,15 +754,58 @@ mod tests {
 
 		assert!(out.contains("Facets (7):"), "{out}");
 		assert!(
-			out.contains("Asserted [3] ssd2tb = true: 4 facets remain (3 removed)."),
+			out.contains(
+				"Asserted [3] ssd2tb = true: 4 facets remain (3 removed: 1 forced true, 2 forced false)."
+			),
 			"{out}"
 		);
 		// After withdrawing, asserting the 4K screen collapses all seven.
 		assert!(
-			out.contains("Asserted [2] screen4k = true: 0 facets remain (7 removed)."),
+			out.contains(
+				"Asserted [2] screen4k = true: 0 facets remain (7 removed: 5 forced true, 2 forced false)."
+			),
 			"{out}"
 		);
 		assert!(out.contains("Stack (depth 1): screen4k=true"), "{out}");
+	}
+
+	#[test]
+	fn repl_why_explains_why_each_facet_was_removed() {
+		let mut session = laptop_session();
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new("assert 3 true\nwhy\nquit\n"), &mut out)
+			.unwrap();
+		let out = String::from_utf8(out).unwrap();
+
+		// Asserting the 2 TB SSD makes itself cautious and rules out the 4K screen
+		// and the premium bundle (which become non-brave).
+		assert!(
+			out.contains("Most recent assertion: [3] ssd2tb = true (3 facets removed)."),
+			"{out}"
+		);
+		assert!(
+			out.contains("now forced true (cautious): [3] ssd2tb"),
+			"{out}"
+		);
+		assert!(
+			out.contains("now forced false (non-brave): [2] screen4k, [5] premium"),
+			"{out}"
+		);
+	}
+
+	#[test]
+	fn repl_why_on_an_empty_stack_explains_nothing() {
+		let mut session = laptop_session();
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new("why\nquit\n"), &mut out)
+			.unwrap();
+		assert!(
+			String::from_utf8(out)
+				.unwrap()
+				.contains("No assertion to explain; the stack is empty."),
+		);
 	}
 
 	#[test]
@@ -631,17 +824,39 @@ mod tests {
 		let mut session = laptop_session();
 		let base = session.base();
 		let report = session.current().clone();
-		let weights = weigh_facets(&mut session.solver, &session.candidates, &base, &report);
-		let weight_of = |index: usize| weights.iter().find(|&&(i, _)| i == index).map(|&(_, w)| w);
+		let asserting_true = weigh_facets(
+			&mut session.solver,
+			&session.candidates,
+			&base,
+			&report,
+			true,
+		);
+		let asserting_false = weigh_facets(
+			&mut session.solver,
+			&session.candidates,
+			&base,
+			&report,
+			false,
+		);
+		let weight_of = |weights: &[(usize, Weight)], index: usize| {
+			weights.iter().find(|&&(i, _)| i == index).map(|&(_, w)| w)
+		};
 
-		// Asserting the 4K screen collapses the whole configuration (weight 7),
-		// while the 2 TB SSD removes only three facets (doc §12).
-		assert_eq!(weight_of(SCREEN4K), Some(Weight::Exact(7)));
-		assert_eq!(weight_of(SSD2TB), Some(Weight::Exact(3)));
-		// Every facet at least removes itself, so no weight is below one.
+		// Asserting the 4K screen true collapses the whole configuration (weight
+		// 7); asserting it false only rules out the premium bundle (weight 2). The
+		// 2 TB SSD removes three facets true but only itself false (doc §12).
+		assert_eq!(weight_of(&asserting_true, SCREEN4K), Some(Weight::Exact(7)));
+		assert_eq!(
+			weight_of(&asserting_false, SCREEN4K),
+			Some(Weight::Exact(2))
+		);
+		assert_eq!(weight_of(&asserting_true, SSD2TB), Some(Weight::Exact(3)));
+		assert_eq!(weight_of(&asserting_false, SSD2TB), Some(Weight::Exact(1)));
+		// Every facet at least removes itself in either polarity.
 		assert!(
-			weights
+			asserting_true
 				.iter()
+				.chain(&asserting_false)
 				.all(|&(_, w)| matches!(w, Weight::Exact(n) if n >= 1))
 		);
 	}
@@ -655,10 +870,12 @@ mod tests {
 		let out = String::from_utf8(out).unwrap();
 
 		assert!(out.contains("Facet weights (7 facets"), "{out}");
+		// Both polarities are shown, headed by their columns.
+		assert!(out.contains("true  false  facet"), "{out}");
 		// The 4K screen is the lowest-indexed maximum-weight facet, so it heads
-		// both the human listing and the machine line.
-		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7"), "{out}");
-		assert!(out.contains("ssd2tb=3"), "{out}");
+		// both the human listing and the machine line; its two polarities differ.
+		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7/2"), "{out}");
+		assert!(out.contains("ssd2tb=3/1"), "{out}");
 		let screen_row = out.find("[2] screen4k").expect("screen4k is listed");
 		let ssd_row = out.find("[3] ssd2tb").expect("ssd2tb is listed");
 		assert!(
@@ -675,11 +892,12 @@ mod tests {
 		session.print_weights(&[GPU, SSD2TB], &mut out);
 		let out = String::from_utf8(out).unwrap();
 
-		// Exactly the two requested facets are weighed, sorted by weight.
+		// Exactly the two requested facets are weighed, sorted by weight, each in
+		// both polarities.
 		assert!(out.contains("Facet weights (2 facets"), "{out}");
 		assert_eq!(out.matches("%%%mzn-facet-weights:").count(), 1, "{out}");
 		assert!(
-			out.contains("%%%mzn-facet-weights: [ssd2tb=3, gpu=2]"),
+			out.contains("%%%mzn-facet-weights: [ssd2tb=3/1, gpu=2/4]"),
 			"{out}"
 		);
 		assert!(!out.contains("screen4k"), "{out}");
@@ -705,7 +923,7 @@ mod tests {
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(
-			out.contains("%%%mzn-facet-weights: [ssd2tb=3, gpu=2]"),
+			out.contains("%%%mzn-facet-weights: [ssd2tb=3/1, gpu=2/4]"),
 			"{out}"
 		);
 		assert!(!out.contains("screen4k"), "{out}");
