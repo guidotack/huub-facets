@@ -60,6 +60,27 @@
 //! probe that proved the unseen polarity unreachable, so a non-minimal core
 //! (which CaDiCaL does not promise to avoid) can only cost probes, never
 //! correctness.
+//!
+//! # Phase-biased weighing
+//!
+//! Bundling does not generalize to facet *weighing*. Weighing recomputes the
+//! facet set once per facet, per polarity ([`weigh_facet`]), and the
+//! post-assertion set of a low-weight facet stays large — so a bundled
+//! recompute would fold its many unseen polarities into one probe that, on a
+//! real model, is far harder to solve than the cheap single-assumption probes
+//! it replaces.
+//!
+//! Instead the weigh recompute keeps per-candidate probing but *biases the
+//! solver's phase*: before each probe it suggests, for every still-one-sided
+//! candidate, the polarity it has not yet been witnessed in. The probe still
+//! assumes only its own target literal, so it stays a cheap single-assumption
+//! solve; the bias merely steers the witness to flip the *other* one-sided
+//! candidates too, so one witness harvests many at once and the loop needs far
+//! fewer probes. A phase suggestion is a heuristic hint, never a constraint, so
+//! the classification — and therefore every weight — is identical to plain
+//! per-candidate probing; only the probe count drops. The interactive `assert`
+//! recompute ([`recompute_facets`]) stays plain per-candidate, where the small,
+//! often-collapsing facet set leaves little to gain.
 
 use crate::solver::{BoolView, Solver, Status, Valuation, View};
 
@@ -137,6 +158,13 @@ enum Strategy {
 	/// Probe each one-sided candidate's unseen polarity on its own: one probe
 	/// per candidate that a witness has not already settled.
 	PerCandidate,
+	/// Like [`Strategy::PerCandidate`], but before each probe bias every
+	/// still-one-sided candidate's phase toward its unseen polarity, so the
+	/// witness flips many of them at once and the loop needs fewer probes. The
+	/// probes stay cheap single-assumption solves — a phase bias is a heuristic
+	/// hint, never a constraint — so the report is identical to
+	/// [`Strategy::PerCandidate`]; see the module documentation.
+	PhasedPerCandidate,
 	/// Probe the unseen polarity of many candidates at once, confirming a whole
 	/// satisfiable bundle as facets in a single probe and using the
 	/// unsatisfiable core to localize the forced ones. Result-identical to
@@ -331,6 +359,27 @@ pub fn recompute_facets(
 	base: &[View<bool>],
 	parent: &FacetReport,
 ) -> FacetReport {
+	recompute_with(slv, candidates, base, parent, Strategy::PerCandidate)
+}
+
+/// The shared body of [`recompute_facets`] and the weigh path: carry over every
+/// candidate's parent class, re-open only the parent's facets for active
+/// probing under the tighter `base`, and resolve them with `strategy`. The
+/// resulting report does not depend on `strategy`; only the probe count does.
+///
+/// The interactive `assert` recompute ([`recompute_facets`]) uses the plain
+/// [`Strategy::PerCandidate`]. Weighing ([`weigh_facet`]) uses
+/// [`Strategy::PhasedPerCandidate`]: a low-weight facet leaves a large child set,
+/// and phase biasing settles it in far fewer probes while keeping each probe a
+/// cheap single-assumption solve — the lever that pays off across the many
+/// recomputations weighing performs.
+fn recompute_with(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	parent: &FacetReport,
+	strategy: Strategy,
+) -> FacetReport {
 	let mut modes = vec![Mode::Probe; candidates.len()];
 	// Carry over every candidate's parent class, then re-open only the parent's
 	// facets for active probing under the tighter base.
@@ -340,7 +389,7 @@ pub fn recompute_facets(
 	for &i in &parent.facets {
 		modes[i] = Mode::Probe;
 	}
-	Classifier::new(slv, candidates, base, &modes).run(Strategy::PerCandidate)
+	Classifier::new(slv, candidates, base, &modes).run(strategy)
 }
 
 /// Weigh every facet in `report`: for each facet `f`, compute how many facets
@@ -349,10 +398,12 @@ pub fn recompute_facets(
 /// Where [`compute_facets`] reports *how much* freedom remains, a weight
 /// reports *how much* asserting a particular facet would spend — the design's
 /// more informative restrictiveness measure. It is opt-in because it is
-/// expensive: each facet costs one incremental [`recompute_facets`] (up to
+/// expensive: each facet costs one incremental recompute (up to
 /// `report.facets.len()` probes), so weighing the whole set is `O(|facets|²)`
 /// probes in the worst case, whereas [`compute_facets`] and
-/// [`recompute_facets`] stay cheap.
+/// [`recompute_facets`] stay cheap. The recompute is phase-biased to keep the
+/// probe count down without making any probe harder (see the module
+/// documentation).
 ///
 /// `base` must be the assumptions under which `report` was computed (the same
 /// `base` passed to the call that produced it); each facet is then weighed
@@ -422,7 +473,7 @@ pub fn weigh_facets(
 ///
 /// This is the per-facet primitive behind [`weigh_facets`]; call it directly to
 /// weigh only a few candidates of interest without paying for the whole set
-/// (each facet costs one [`recompute_facets`]). The same conventions apply:
+/// (each facet costs one phase-biased recompute). The same conventions apply:
 /// `value` selects the polarity to assert (`true` for the facet, `false` for
 /// its negation), `base` must be the assumptions under which `report` was
 /// computed, and an interrupted recomputation yields [`Weight::Unknown`].
@@ -477,7 +528,16 @@ pub fn weigh_facet(
 	let mut extended = Vec::with_capacity(base.len() + 1);
 	extended.extend_from_slice(base);
 	extended.push(literal);
-	let child = recompute_facets(slv, candidates, &extended, report);
+	// Resolve with phase biasing: a low-weight facet leaves a large child set,
+	// where steering witnesses toward the unseen polarities settles many
+	// candidates per probe (see `recompute_with` and the module documentation).
+	let child = recompute_with(
+		slv,
+		candidates,
+		&extended,
+		report,
+		Strategy::PhasedPerCandidate,
+	);
 	weight_of(report, &child)
 }
 
@@ -631,6 +691,7 @@ impl<'a> Classifier<'a> {
 
 		match strategy {
 			Strategy::PerCandidate => self.resolve_per_candidate(),
+			Strategy::PhasedPerCandidate => self.resolve_per_candidate_phased(),
 			Strategy::Bundled => {
 				let frontier: Vec<usize> = (0..n).filter(|&i| self.needs_probe(i)).collect();
 				self.resolve_group(&frontier);
@@ -649,6 +710,33 @@ impl<'a> Classifier<'a> {
 		let n = self.candidates.len();
 		while let Some(i) = (0..n).find(|&i| self.needs_probe(i)) {
 			self.probe_one(i);
+		}
+	}
+
+	/// Resolve the one-sided candidates like [`Self::resolve_per_candidate`],
+	/// but before each probe bias every still-one-sided candidate toward its
+	/// unseen polarity. The probe still assumes only the single literal it
+	/// targets, so it stays a cheap single-assumption solve; the phase bias
+	/// merely steers its witness to flip the *other* one-sided candidates too,
+	/// so one witness harvests many of them and the loop needs far fewer
+	/// probes. The bias is a heuristic hint, so the classification it reaches
+	/// is identical to the plain per-candidate strategy.
+	fn resolve_per_candidate_phased(&mut self) {
+		let n = self.candidates.len();
+		while let Some(i) = (0..n).find(|&i| self.needs_probe(i)) {
+			// Re-bias every still-one-sided candidate each round: harvesting and the
+			// solver's own phase saving move the targets between probes.
+			for j in 0..n {
+				if self.needs_probe(j) {
+					let unseen = self.unseen_lit(j);
+					self.slv.suggest_phase(unseen);
+				}
+			}
+			self.probe_one(i);
+		}
+		// Leave the solver's phase selection as we found it for the next probe.
+		for candidate in self.candidates {
+			self.slv.clear_phase(candidate.view);
 		}
 	}
 
@@ -770,7 +858,8 @@ mod tests {
 	use crate::{
 		facet::{
 			Candidate, Class, Classifier, FacetReport, Mode, Strategy, Weight, compute_facets,
-			compute_facets_bundled, recompute_facets, weigh_facet, weigh_facets,
+			compute_facets_bundled, recompute_facets, recompute_with, weigh_facet, weigh_facets,
+			weight_of,
 		},
 		model::Model,
 		solver::{BoolView, Solver, Status, TerminationSignal, View},
@@ -1160,6 +1249,118 @@ mod tests {
 		assert_eq!(incremental, full);
 	}
 
+	/// The phase-biased recompute that backs the weigh path reaches exactly the
+	/// same report as the plain per-candidate recompute and a full computation
+	/// under the tighter base, including the carried non-facet classes. This is
+	/// the correctness guarantee that lets `weigh_facet` resolve with phase
+	/// biasing.
+	#[test]
+	fn phased_recompute_matches_per_candidate_and_full() {
+		// `x` forced true; `a`, `b`, `c` free under `at least one`, so asserting one
+		// of them leaves the other two facets — a large child set, the weigh case.
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let free: Vec<_> = (0..3).map(|_| prb.new_bool_decision()).collect();
+		prb.proposition(Formula::Atom(x)).post().unwrap();
+		prb.proposition(Formula::Or(free.iter().map(|&v| v.into()).collect()))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, x), "x"),
+			candidate(map.get(&mut slv, free[0]), "a"),
+			candidate(map.get(&mut slv, free[1]), "b"),
+			candidate(map.get(&mut slv, free[2]), "c"),
+		];
+
+		let parent = compute_facets(&mut slv, &candidates, &[]);
+		assert_eq!(facet_labels(&parent, &candidates), vec!["a", "b", "c"]);
+
+		// Assert `a` true: a low-weight facet that removes only itself.
+		let base = [candidates[1].view];
+		let plain = recompute_with(
+			&mut slv,
+			&candidates,
+			&base,
+			&parent,
+			Strategy::PerCandidate,
+		);
+		let phased = recompute_with(
+			&mut slv,
+			&candidates,
+			&base,
+			&parent,
+			Strategy::PhasedPerCandidate,
+		);
+		let full = compute_facets(&mut slv, &candidates, &base);
+		assert_eq!(phased, plain, "phased recompute must match per-candidate");
+		assert_eq!(
+			phased, full,
+			"phased recompute must match a full computation"
+		);
+		// `x` stays carried forced-true, `a` is forced, `b` and `c` remain facets.
+		assert_eq!(phased.classes[0], (0, Class::ForcedTrue));
+		assert_eq!(facet_labels(&phased, &candidates), vec!["b", "c"]);
+	}
+
+	/// Phase biasing settles a large post-assertion facet set in fewer probes
+	/// than the plain per-candidate recompute, while reaching the same report —
+	/// the saving that motivates phase biasing the weigh path. Each strategy
+	/// runs on its own solver so the probe counts are not skewed by clauses
+	/// the other run learned.
+	#[test]
+	fn phased_recompute_uses_fewer_probes_when_weighing() {
+		// Six independent free Booleans: asserting one leaves the other five
+		// facets, a large child set. Biasing the five toward their unseen polarity
+		// lets one witness flip them all, where plain probing fans out.
+		let build = || {
+			let mut prb = Model::default();
+			let vars: Vec<_> = (0..6).map(|_| prb.new_bool_decision()).collect();
+			let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+			let candidates: Vec<_> = vars
+				.iter()
+				.enumerate()
+				.map(|(i, &v)| candidate(map.get(&mut slv, v), &format!("v{i}")))
+				.collect();
+			(slv, candidates)
+		};
+		// The weigh path's modes: carry every parent class, re-open the facets.
+		let weigh_modes = |parent: &FacetReport, n: usize| {
+			let mut modes = vec![Mode::Probe; n];
+			for &(i, class) in &parent.classes {
+				modes[i] = Mode::Carry(class);
+			}
+			for &i in &parent.facets {
+				modes[i] = Mode::Probe;
+			}
+			modes
+		};
+
+		let (mut slv_plain, cands_plain) = build();
+		let parent_plain = compute_facets(&mut slv_plain, &cands_plain, &[]);
+		let base_plain = [cands_plain[0].view];
+		let modes_plain = weigh_modes(&parent_plain, cands_plain.len());
+		let mut plain = Classifier::new(&mut slv_plain, &cands_plain, &base_plain, &modes_plain);
+		let report_plain = plain.run(Strategy::PerCandidate);
+		let probes_plain = plain.probes;
+
+		let (mut slv_ph, cands_ph) = build();
+		let parent_ph = compute_facets(&mut slv_ph, &cands_ph, &[]);
+		let base_ph = [cands_ph[0].view];
+		let modes_ph = weigh_modes(&parent_ph, cands_ph.len());
+		let mut phased = Classifier::new(&mut slv_ph, &cands_ph, &base_ph, &modes_ph);
+		let report_ph = phased.run(Strategy::PhasedPerCandidate);
+		let probes_ph = phased.probes;
+
+		assert_eq!(report_plain, report_ph, "strategies must agree");
+		// Asserting v0 forces it and leaves v1..v5 facets.
+		assert_eq!(report_ph.facets.len(), 5);
+		assert!(
+			probes_ph < probes_plain,
+			"phased used {probes_ph} probes, per-candidate {probes_plain}"
+		);
+	}
+
 	/// An interrupted probe is reported honestly as [`Class::Undetermined`]
 	/// rather than guessed as feasible or infeasible.
 	#[test]
@@ -1420,43 +1621,89 @@ mod tests {
 		assert!(weights.iter().all(|&(_, w)| w == Weight::Exact(1)));
 	}
 
-	/// A weight whose recomputation is interrupted is reported
-	/// [`Weight::Unknown`] rather than guessed, mirroring the engine's handling
-	/// of an undetermined class. The facets are computed cleanly first, then
-	/// the terminate callback interrupts every subsequent probe.
+	/// The weight is [`Weight::Unknown`] exactly when an interrupted re-probe
+	/// leaves one of the parent's facets [`Class::Undetermined`], and exact
+	/// otherwise. Tested directly on [`weight_of`] so it does not depend on
+	/// when the solver consults its terminate callback (which varies by
+	/// strategy and by what assignment the solver has cached or been biased
+	/// toward).
 	#[test]
-	fn interrupted_weight_is_unknown() {
+	fn weight_is_unknown_only_when_a_parent_facet_is_undetermined() {
+		let parent = FacetReport {
+			feasible: true,
+			classes: vec![(0, Class::Facet), (1, Class::Facet)],
+			facets: vec![0, 1],
+		};
+		// Facet 0 became forced, facet 1's re-probe was interrupted: the weight is
+		// not yet known.
+		let interrupted = FacetReport {
+			feasible: true,
+			classes: vec![(0, Class::ForcedTrue), (1, Class::Undetermined)],
+			facets: vec![],
+		};
+		assert_eq!(weight_of(&parent, &interrupted), Weight::Unknown);
+		// Both facets resolved (0 forced, 1 still a facet): asserting removed one.
+		let resolved = FacetReport {
+			feasible: true,
+			classes: vec![(0, Class::ForcedTrue), (1, Class::Facet)],
+			facets: vec![1],
+		};
+		assert_eq!(weight_of(&parent, &resolved), Weight::Exact(1));
+	}
+
+	/// Interruption is honest but never wrong: weighing under a
+	/// terminate-everything callback returns, for each facet, either
+	/// [`Weight::Unknown`] or exactly the weight a clean run would. This must
+	/// hold for the phase-biased recompute the weigh path uses, whose hinted
+	/// witnesses can complete a probe even under the callback (so not every
+	/// interrupted weight collapses to `Unknown`).
+	#[test]
+	fn interrupted_weighing_is_never_wrong() {
 		let mut prb = Model::default();
-		let x = prb.new_bool_decision();
-		let y = prb.new_bool_decision();
-		let z = prb.new_bool_decision();
-		prb.proposition(Formula::Or(vec![x.into(), y.into(), z.into()]))
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		// `a -> b -> c`: every variable free in some solution, so all are facets
+		// with distinct clean weights (3, 2, 1) — exact, varied reference values.
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
 			.post()
 			.unwrap();
 		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
 		let candidates = [
-			candidate(map.get(&mut slv, x), "x"),
-			candidate(map.get(&mut slv, y), "y"),
-			candidate(map.get(&mut slv, z), "z"),
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
 		];
 
 		let report = compute_facets(&mut slv, &candidates, &[]);
-		assert_eq!(report.facets, vec![0, 1, 2]);
+		let truth = weigh_facets(&mut slv, &candidates, &[], &report, true);
 
 		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
-		let weights = weigh_facets(&mut slv, &candidates, &[], &report, true);
+		let interrupted = weigh_facets(&mut slv, &candidates, &[], &report, true);
+
 		assert_eq!(
-			weights.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
-			vec![0, 1, 2]
+			interrupted.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
+			truth.iter().map(|&(i, _)| i).collect::<Vec<_>>()
 		);
-		assert!(weights.iter().all(|&(_, w)| w == Weight::Unknown));
+		for (&(_, clean), &(_, maybe)) in truth.iter().zip(&interrupted) {
+			match maybe {
+				Weight::Unknown => {}
+				Weight::Exact(_) => assert_eq!(
+					maybe, clean,
+					"an interrupted weight, if reported at all, must be the true weight"
+				),
+			}
+		}
 	}
 
-	/// Bundled probing must reach exactly the same report as per-candidate
-	/// probing, and both must agree with the per-literal brute-force oracle.
-	/// This is the correctness guarantee that makes bundling a pure
-	/// accelerator. Only valid for feasible models, where every candidate is
-	/// classified.
+	/// Every non-baseline strategy must reach exactly the same report as plain
+	/// per-candidate probing, and per-candidate must agree with the per-literal
+	/// brute-force oracle. This is the correctness guarantee that makes both
+	/// bundling and phase biasing pure accelerators. Only valid for feasible
+	/// models, where every candidate is classified.
 	fn check_strategies_agree(slv: &mut Solver, candidates: &[Candidate], base: &[View<bool>]) {
 		let per_candidate = compute_facets(slv, candidates, base);
 		let bundled = compute_facets_bundled(slv, candidates, base);
@@ -1464,11 +1711,20 @@ mod tests {
 			bundled, per_candidate,
 			"bundled report must equal the per-candidate report"
 		);
-		let reference = brute_force(slv, candidates, base);
-		let bundled_classes: Vec<Class> = bundled.classes.iter().map(|&(_, c)| c).collect();
+		// Phase biasing only hints the solver's branching, so its report must match.
+		let modes = vec![Mode::Probe; candidates.len()];
+		let phased =
+			Classifier::new(slv, candidates, base, &modes).run(Strategy::PhasedPerCandidate);
 		assert_eq!(
-			bundled_classes, reference,
-			"bundled classes must equal the brute-force reference"
+			phased, per_candidate,
+			"phased report must equal the per-candidate report"
+		);
+		let reference = brute_force(slv, candidates, base);
+		let per_candidate_classes: Vec<Class> =
+			per_candidate.classes.iter().map(|&(_, c)| c).collect();
+		assert_eq!(
+			per_candidate_classes, reference,
+			"per-candidate classes must equal the brute-force reference"
 		);
 	}
 

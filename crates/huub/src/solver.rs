@@ -1034,6 +1034,30 @@ impl<Sat: ExternalPropagation + Assumptions> Solver<Sat> {
 			SatSolveResult::Unknown => Status::Unknown,
 		}
 	}
+
+	/// Suggest that the SAT solver try the polarity that makes `view` true
+	/// first when it next branches on the underlying Boolean variable.
+	///
+	/// This only biases the solver's phase selection; it is a heuristic hint,
+	/// not an assumption or a clause. It can change *which* satisfying
+	/// assignment a search returns, but never *whether* one exists, so it
+	/// cannot affect soundness or completeness. Facet weighing uses it to
+	/// steer witnesses toward revealing a candidate's unseen polarity. A
+	/// constant `view` has no underlying variable to bias and is ignored.
+	pub(crate) fn suggest_phase(&mut self, view: View<bool>) {
+		if let BoolView::Lit(lit) = view.0 {
+			self.sat.phase(lit.0);
+		}
+	}
+
+	/// Clear a phase suggestion previously set on `view`'s variable by
+	/// [`suggest_phase`](Self::suggest_phase), returning it to the solver's
+	/// default phase selection. A constant `view` is ignored.
+	pub(crate) fn clear_phase(&mut self, view: View<bool>) {
+		if let BoolView::Lit(lit) = view.0 {
+			self.sat.unphase(lit.0);
+		}
+	}
 }
 
 #[bon]
