@@ -43,9 +43,22 @@ A candidate is any `var bool`.
 It can be a primitive Boolean decision, or a *reified condition* — a Boolean variable defined by an equality such as `premium = gpu /\ screen4k` or `budget_heavy = price >= 1800`.
 Naming the condition gives the candidate a readable label in the tool's output.
 
-Using a predicate, rather than an annotation on each variable, is deliberate.
-A Boolean variable that is only declared to track a condition is "write-only", and MiniZinc's flattening would eliminate it or inline its definition, taking any annotation with it.
-Passing the conditions through a `huub_facet` constraint keeps them alive as real, named Boolean variables.
+Carrying the candidate set in a *constraint* is deliberate.
+A Boolean variable that is only declared to track a condition is "write-only", and MiniZinc's flattening would eliminate it or inline its definition, taking a bare marker annotation with it.
+A `huub_facet` constraint is the "use" that keeps such a variable alive as a real, named Boolean variable.
+
+### A shorthand: the `::facet` and `::facets` annotations
+
+When you would rather mark a candidate where you declare it than gather the candidates into one constraint, the library provides a `::facet` annotation for a single `var bool` and a `::facets` annotation for a whole array of them:
+
+```mzn
+var bool: gpu      ::facet;
+var bool: premium  ::facet = gpu /\ screen4k;
+
+array[1..3] of var bool: extras ::facets = [battery, ssd2tb, cellular];
+```
+
+These are exact sugar: `::facet` lowers to a `huub_facet([x])` call for the variable it annotates, and `::facets` to a single `huub_facet` call over the whole array. That call is also what keeps the variables alive, so — unlike a bare marker annotation — they survive flattening. The annotation styles and the explicit `huub_facet` constraint can be mixed freely, and each variable's name is still used as its label.
 
 ### Candidates must be fully reified
 
