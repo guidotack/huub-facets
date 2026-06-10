@@ -1,5 +1,5 @@
 % laptop_config.mzn — facet-exploration proof-of-concept.
-include "fzn_facet.mzn";
+include "experimental/facet.mzn";
 
 int: budget     = 2000;
 int: base_price =  800;

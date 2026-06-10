@@ -23,11 +23,11 @@ The number of facets is therefore a direct measure of "how much freedom is left"
 ## Declaring candidates with `huub_facet`
 
 You choose which Boolean conditions are candidates by listing them in a `huub_facet` constraint.
-The predicate lives in Huub's experimental MiniZinc library, in `fzn_facet.mzn`.
-Include it, and make sure the experimental facet directory is on MiniZinc's include path, then list your candidates:
+The predicate lives in Huub's experimental MiniZinc library, exposed through `experimental/facet.mzn`.
+Include it — it is found automatically on Huub's library path (`-Ghuub`, which the solver configuration sets) — then list your candidates:
 
 ```mzn
-include "fzn_facet.mzn";
+include "experimental/facet.mzn";
 
 var bool: gpu;
 var bool: battery;
@@ -83,7 +83,7 @@ The following product-configuration model has hand-checkable facets and a delibe
 A laptop has a base price of 800 and a budget of 2000, leaving 1200 of headroom for options.
 
 ```mzn
-include "fzn_facet.mzn";
+include "experimental/facet.mzn";
 
 int: budget     = 2000;
 int: base_price =  800;
@@ -115,18 +115,30 @@ solve satisfy;
 ```
 
 The `facet` subcommand reads the FlatZinc JSON that MiniZinc produces, exactly as the normal solve path does.
-Flatten the model to JSON, keeping the experimental facet directory on the include path:
+There are two ways to run it.
+
+The simplest is the bundled `Huub Facet` solver configuration, which lets MiniZinc compile the model and hand it straight to `huub facet`.
+This is ideal for the non-interactive modes below:
 
 ```sh
-minizinc -c --solver huub -I <huub-share>/minizinc/huub/experimental/facet \
-  --fzn-format json --output-fzn-to-file laptop_config.fzn.json laptop_config.mzn
+minizinc --solver huub-facet --list laptop_config.mzn
+```
+
+Alternatively — and necessarily for the interactive session, since MiniZinc does not forward a terminal to the solver — flatten the model to JSON once and run the `facet` subcommand on the result directly:
+
+```sh
+minizinc -c --solver huub --fzn-format json \
+  --output-fzn-to-file laptop_config.fzn.json laptop_config.mzn
+huub facet laptop_config.fzn.json   # then explore interactively
 ```
 
 ## Listing facets
 
-The quickest way to see the current facets is the non-interactive `--list` mode, which computes the facets once and exits:
+The quickest way to see the current facets is the non-interactive `--list` mode, which computes the facets once and exits.
+Use either invocation — the `Huub Facet` solver on the model, or the `facet` subcommand on the flattened file:
 
 ```sh
+minizinc --solver huub-facet --list laptop_config.mzn
 huub facet --list laptop_config.fzn.json
 ```
 
