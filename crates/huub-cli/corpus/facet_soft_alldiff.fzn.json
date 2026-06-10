@@ -1,0 +1,36 @@
+{
+  "variables": {
+    "X_INTRODUCED_0_" : { "type" : "int", "domain" : [[1, 2]] },
+    "X_INTRODUCED_1_" : { "type" : "int", "domain" : [[1, 2]] },
+    "X_INTRODUCED_2_" : { "type" : "int", "domain" : [[1, 2]] },
+    "viol" : { "type" : "int", "domain" : [[0, 3]], "defined" : true },
+    "X_INTRODUCED_3_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_4_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_5_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_6_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_7_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true },
+    "X_INTRODUCED_8_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_9_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true },
+    "X_INTRODUCED_10_" : { "type" : "bool", "introduced": true, "defined" : true },
+    "X_INTRODUCED_11_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true }
+  },
+  "arrays": {
+    "x" : { "a": ["X_INTRODUCED_0_", "X_INTRODUCED_1_", "X_INTRODUCED_2_"] }
+  },
+  "constraints": [
+    { "id" : "huub_facet_chain", "args" : ["viol", 0, ["X_INTRODUCED_3_", "X_INTRODUCED_4_", "X_INTRODUCED_5_", true]]},
+    { "id" : "int_lin_eq", "args" : [[1, 1, 1, -1], ["X_INTRODUCED_7_", "X_INTRODUCED_9_", "X_INTRODUCED_11_", "viol"], 0], "ann" : ["facet"], "defines" : "viol"},
+    { "id" : "int_le_reif", "args" : ["viol", 0, "X_INTRODUCED_3_"], "defines" : "X_INTRODUCED_3_"},
+    { "id" : "int_le_reif", "args" : ["viol", 1, "X_INTRODUCED_4_"], "defines" : "X_INTRODUCED_4_"},
+    { "id" : "int_le_reif", "args" : ["viol", 2, "X_INTRODUCED_5_"], "defines" : "X_INTRODUCED_5_"},
+    { "id" : "int_eq_reif", "args" : ["X_INTRODUCED_0_", "X_INTRODUCED_1_", "X_INTRODUCED_6_"], "defines" : "X_INTRODUCED_6_"},
+    { "id" : "bool2int", "args" : ["X_INTRODUCED_6_", "X_INTRODUCED_7_"], "defines" : "X_INTRODUCED_7_"},
+    { "id" : "int_eq_reif", "args" : ["X_INTRODUCED_0_", "X_INTRODUCED_2_", "X_INTRODUCED_8_"], "defines" : "X_INTRODUCED_8_"},
+    { "id" : "bool2int", "args" : ["X_INTRODUCED_8_", "X_INTRODUCED_9_"], "defines" : "X_INTRODUCED_9_"},
+    { "id" : "int_eq_reif", "args" : ["X_INTRODUCED_1_", "X_INTRODUCED_2_", "X_INTRODUCED_10_"], "defines" : "X_INTRODUCED_10_"},
+    { "id" : "bool2int", "args" : ["X_INTRODUCED_10_", "X_INTRODUCED_11_"], "defines" : "X_INTRODUCED_11_"}
+  ],
+  "output": ["x"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

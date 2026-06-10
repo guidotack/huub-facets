@@ -167,6 +167,7 @@ The available commands are:
 - `list` — show the current facets with their indices and labels.
 - `weights [<index>...]` — weigh facets: how many facets asserting each one would remove, in *both* polarities (asserting it `true` versus `false`); see [Weighing facets](#weighing-facets). With no indices it weighs every current facet; given indices, it weighs only those (each must be a current facet). This is opt-in because it is much more expensive than `list`.
 - `assert <index> [true|false]` — assert the chosen polarity of a candidate (the polarity defaults to `true`), then recompute. Only a *current* facet can be asserted, which is what guarantees the model stays satisfiable.
+- `assert <chain> <= <n>` (or `>= <n>`) — bound a [facet chain](#softening-a-constraint-into-a-facet-chain)'s quantity, pinning it from one end. The threshold must be one that is currently a facet, which again keeps the model satisfiable.
 - `why` — explain the most recent assertion: the facets it removed, grouped by whether each became *cautious* (now true in every solution) or *non-brave* (now false in every solution).
 - `solution` (or `sol`) — print a representative solution consistent with the current assumptions; see [Showing a solution](#showing-a-solution).
 - `withdraw` — undo the most recent assertion, restoring the previous facets from the cache.
@@ -300,6 +301,53 @@ The GPU again shows the asymmetry: weight 2 asserted `true`, but weight 4 assert
 If a weight's recomputation is interrupted by `--time-limit`, the weight is reported as `?` rather than guessed, the same honesty as an undetermined class.
 The machine-readable `%%%mzn-facet-weights` line mirrors `%%%mzn-facets`, pairing each facet label with its two weights as `true/false` (either of which may be `?`).
 
+## Softening a constraint into a facet chain
+
+A Boolean facet candidate asks a yes/no question. But some of the most useful questions are quantitative: not *is `all_different(x)` satisfied?* — in a tight model it may be impossible — but *how far is it from being satisfiable, and how much would I have to relax it before the relaxation becomes a real fork in the search space?*
+
+The way to ask this is to replace the hard constraint with a **soft** one: an integer *violation* measure that is `0` when the constraint holds and grows as it is broken. For `all_different`, a natural measure is the number of colliding pairs:
+
+```mzn
+function var int: soft_alldiff(array[int] of var int: x) =
+    sum (i, j in index_set(x) where i < j) (bool2int(x[i] = x[j]));
+```
+
+Each threshold `viol <= i` is then an ordinary Boolean facet candidate, and together they form a **chain**: `viol <= i` implies `viol <= i+1` in every solution. The `::facet` annotation on an integer variable builds this whole ladder for you:
+
+```mzn
+array[1..3] of var 1..2: x;
+var 0..3: viol ::facet = soft_alldiff(x);
+```
+
+Two things to note about the declaration:
+
+- The annotation goes on the **variable name**, before the `=`, like any declaration annotation — `var 0..3: viol ::facet = …`, not `… = soft_alldiff(x) ::facet`.
+- The variable needs a **finite domain** (`var 0..3:`, not bare `var int:`): the ladder enumerates one rung per value `i` in `lb(viol)..ub(viol)`, which must be finite. (Under the hood, `::facet` on an integer lowers to a `huub_facet_chain` predicate; you can also write that call directly if you prefer.)
+
+Because the rungs are ordered, Huub does not probe them one by one. The whole ladder's facet structure is fixed by the **reachable range** `[vmin, vmax]` of the quantity — the threshold `viol <= i` is a facet exactly when `vmin ≤ i ≤ vmax − 1` — so two binary searches over the rungs pin it in a logarithmic number of probes, however fine the ladder.
+
+`list` reports a chain by its range and the band of thresholds that are facets:
+
+```
+$ huub facet --list soft_alldiff.fzn.json
+Facets (0):
+%%%mzn-facets: []
+Facet chains (1):
+  viol: brave range [1, 3], facets viol <= 1 .. viol <= 2 (2 facets)
+%%%mzn-facet-chains: [viol=1..2]
+```
+
+Read this off directly: three variables over two values cannot all differ, so at least one pair always collides (`vmin = 1`) and all three can coincide (`vmax = 3`). The hard `all_different` (`viol <= 0`) is therefore not even feasible — you must allow **one** collision before the threshold becomes reachable — and `viol <= 1` and `viol <= 2` are the facets: the genuine forks in the remaining space. The machine-readable `%%%mzn-facet-chains` line gives each chain as `label=lo..hi` (or `label=det` when the quantity is determined to a single value, `label=?` when a probe was interrupted).
+
+You explore a chain by **bounding** it, pinning the quantity from either end:
+
+```
+facet> assert viol <= 2
+Asserted viol <= 2: determined (= 1), no facets.
+```
+
+Asserting `viol <= 2` here collapses the quantity to a single value, because `viol` is reachable only at 1 or 3 — equality is transitive, so two colliding pairs force a third, and `viol = 2` never occurs. The engine handles such gaps correctly: a threshold is a facet whenever *some* solution falls on each side of it, whether or not the values in between are reachable. Pinning the other end with `assert viol >= 2` instead lifts the lower bound. As with facet assertions, only a threshold that is currently a facet may be asserted, and withdrawing restores the previous band from the cache.
+
 ## Preset assertions
 
 You can apply assertions up front with the repeatable `--assert` option, by label.
@@ -317,6 +365,7 @@ Facets (0):
 ```
 
 Each preset must be a facet at the point it is applied, for the same safety reason as the interactive `assert`.
+A chain bound can be preset the same way, by writing it as the comparison: `--assert "viol<=2"` (or `viol>=2`).
 
 ## Limits and undecided candidates
 
@@ -363,3 +412,6 @@ The weights are exposed as [`weigh_facets`](https://docs.rs/huub/latest/huub/fac
 Both take a `value: bool` selecting the polarity to weigh — `true` for asserting the facet, `false` for asserting its negation — so a caller can ask for either or, like the `weights` command, both.
 They are kept separate from [`compute_facets`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets.html) precisely so that the common case stays cheap and only callers that want weights pay for them.
 Each weight is a recomputation that biases the solver's phase toward the candidates' unseen polarities, so one witness reveals many at once: this keeps the probe count down without making any probe harder, the difference between weighing a large facet set in seconds rather than minutes.
+
+A facet chain is resolved with [`resolve_chain`](https://docs.rs/huub/latest/huub/facet/fn.resolve_chain.html), which takes a [`Chain`](https://docs.rs/huub/latest/huub/facet/struct.Chain.html) — a label, a base offset, and the ascending rung views — and returns a [`ChainReport`](https://docs.rs/huub/latest/huub/facet/struct.ChainReport.html) with the reachable range and the facet band.
+It works only on the Boolean rungs, recovering each witness's step from their values, and trusts the ascending-chain property (guaranteed by the front-end) to settle the whole ladder in two binary searches; in debug builds every witness is checked for an inversion.
