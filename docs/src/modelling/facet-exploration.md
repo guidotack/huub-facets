@@ -168,6 +168,7 @@ The available commands are:
 - `weights [<index>...]` — weigh facets: how many facets asserting each one would remove, in *both* polarities (asserting it `true` versus `false`); see [Weighing facets](#weighing-facets). With no indices it weighs every current facet; given indices, it weighs only those (each must be a current facet). This is opt-in because it is much more expensive than `list`.
 - `assert <index> [true|false]` — assert the chosen polarity of a candidate (the polarity defaults to `true`), then recompute. Only a *current* facet can be asserted, which is what guarantees the model stays satisfiable.
 - `why` — explain the most recent assertion: the facets it removed, grouped by whether each became *cautious* (now true in every solution) or *non-brave* (now false in every solution).
+- `solution` (or `sol`) — print a representative solution consistent with the current assumptions; see [Showing a solution](#showing-a-solution).
 - `withdraw` — undo the most recent assertion, restoring the previous facets from the cache.
 - `reset` — clear the whole assumption stack.
 - `status` — show the assumption stack and the current facet count.
@@ -212,6 +213,31 @@ Most recent assertion: [3] ssd2tb = true (3 facets removed).
 ```
 
 The difference between "7 facets removed" and "3 facets removed" is the "how much does this choice cost me" signal that makes the exploration useful.
+
+## Showing a solution
+
+Facets and weights describe *which choices remain*; sometimes you also want to see *a concrete configuration* that satisfies the choices you have made so far.
+The `solution` command (or `sol`, or the non-interactive `--solution` flag) prints one:
+
+```text
+facet> assert 2 true
+Asserted [2] screen4k = true: 0 facets remain (6 removed: 5 forced true, 1 forced false).
+facet> solution
+%%%mzn-sol-begin
+gpu = true;
+battery = true;
+screen4k = true;
+ssd2tb = false;
+cellular = false;
+----------
+%%%mzn-sol-end
+```
+
+It re-solves under the current assumptions — always feasible, since every asserted facet is brave — and prints the model's output variables.
+The `%%%mzn-sol-begin`/`%%%mzn-sol-end` markers let a MiniZinc frontend driving the tool render the enclosed assignment through the model's output section, exactly as it would for an ordinary solution.
+
+The solution is *a* configuration consistent with your assertions, not a canonical one: it is whatever the solver finds.
+When the assertions pin the model down to a single solution — as asserting the 4K screen does here — that one solution is all there is; otherwise you get one representative of the remaining solution space.
 
 ## Weighing facets
 

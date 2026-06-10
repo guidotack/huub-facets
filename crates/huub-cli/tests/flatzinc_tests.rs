@@ -201,6 +201,39 @@ mod tests {
 		assert!(!out.contains("screen4k"), "{out}");
 	}
 
+	/// `huub facet --solution` prints a representative solution for the current
+	/// assumptions, wrapped in the MiniZinc solution markers. Asserting the 4K
+	/// screen forces the whole configuration, so every output variable is fully
+	/// determined: the chain screen4k -> gpu -> battery, and the budget then
+	/// rules out the SSD and the modem.
+	#[test]
+	fn facet_solution_emits_a_marked_solution() {
+		use std::ffi::OsString;
+
+		let args: Vec<OsString> = vec![
+			"huub".into(),
+			"facet".into(),
+			"--solution".into(),
+			"--assert".into(),
+			"screen4k=true".into(),
+			"./corpus/facet_laptop_config.fzn.json".into(),
+		];
+		let cli = huub_cli::Cli::try_parse_from(args).expect("parse facet arguments");
+		let mut out = Vec::new();
+		let mut cli = cli.with_stdout(&mut out);
+		cli.run().expect("facet subcommand failed");
+		drop(cli);
+		let out = String::from_utf8(out).expect("solver produced non-UTF-8 output");
+
+		assert!(out.contains("%%%mzn-sol-begin"), "{out}");
+		assert!(out.contains("%%%mzn-sol-end"), "{out}");
+		assert!(out.contains("screen4k = true;"), "{out}");
+		assert!(out.contains("gpu = true;"), "{out}");
+		assert!(out.contains("battery = true;"), "{out}");
+		assert!(out.contains("ssd2tb = false;"), "{out}");
+		assert!(out.contains("cellular = false;"), "{out}");
+	}
+
 	assert_first_solution!(seq_search_1);
 	assert_first_solution!(seq_search_2);
 	assert_first_solution!(seq_search_3);
