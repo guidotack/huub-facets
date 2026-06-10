@@ -140,25 +140,36 @@ impl StageArgs {
 			true,
 		);
 
+		let solvers_dir = self
+			.output_dir
+			.join("share")
+			.join("minizinc")
+			.join("solvers");
 		MznConfigArgs {
-			output_path: self
-				.output_dir
-				.join("share")
-				.join("minizinc")
-				.join("solvers")
-				.join("huub-dev.msc"),
+			output_path: solvers_dir.join("huub-dev.msc"),
 			dev: true,
+			facet: false,
 			executable: Some("../../../bin/huub-dev".into()),
 		}
 		.run();
 		MznConfigArgs {
-			output_path: self
-				.output_dir
-				.join("share")
-				.join("minizinc")
-				.join("solvers")
-				.join("huub.msc"),
+			output_path: solvers_dir.join("huub.msc"),
 			dev: false,
+			facet: false,
+			executable: None,
+		}
+		.run();
+		MznConfigArgs {
+			output_path: solvers_dir.join("huub-facet-dev.msc"),
+			dev: true,
+			facet: true,
+			executable: Some("../../../bin/huub-dev".into()),
+		}
+		.run();
+		MznConfigArgs {
+			output_path: solvers_dir.join("huub-facet.msc"),
+			dev: false,
+			facet: true,
 			executable: None,
 		}
 		.run();
