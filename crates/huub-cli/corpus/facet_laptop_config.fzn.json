@@ -5,6 +5,7 @@
     "screen4k" : { "type" : "bool" },
     "ssd2tb" : { "type" : "bool" },
     "cellular" : { "type" : "bool" },
+    "price" : { "type" : "int", "domain" : [[800, 2450]], "defined" : true },
     "X_INTRODUCED_1_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true },
     "X_INTRODUCED_2_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true },
     "X_INTRODUCED_3_" : { "type" : "int", "domain" : [[0, 1]], "introduced": true, "defined" : true },
@@ -15,22 +16,25 @@
   },
   "arrays": {
     "X_INTRODUCED_0_" : { "a": [300, 400, 150, 600, 200] },
-    "X_INTRODUCED_6_" : { "a": [-300, -400, -150, -600, -200] }
+    "X_INTRODUCED_6_" : { "a": [-300, -400, -150, -600, -200] },
+    "X_INTRODUCED_7_" : { "a": [{ "string" : "discrete GPU (+600)" }, { "string" : "large battery (+150)" }, { "string" : "4K display (+400)" }, { "string" : "2 TB SSD (+300)" }, { "string" : "5G modem (+200)" }, { "string" : "discrete GPU and 4K display together" }, { "string" : "configuration costs at least 1800" }] },
+    "X_INTRODUCED_8_" : { "a": [{ "string" : "gpu" }, { "string" : "battery" }, { "string" : "screen4k" }, { "string" : "ssd2tb" }, { "string" : "cellular" }, { "string" : "premium" }, { "string" : "budget_heavy" }] }
   },
   "constraints": [
     { "id" : "bool_clause", "args" : [["gpu"], ["screen4k"]]},
     { "id" : "bool_clause", "args" : [["battery"], ["gpu"]]},
     { "id" : "int_lin_le", "args" : ["X_INTRODUCED_0_", ["X_INTRODUCED_5_", "X_INTRODUCED_4_", "X_INTRODUCED_3_", "X_INTRODUCED_2_", "X_INTRODUCED_1_"], 1200]},
-    { "id" : "huub_facet", "args" : [["gpu", "battery", "screen4k", "ssd2tb", "cellular", "premium", "budget_heavy"]]},
+    { "id" : "huub_facet", "args" : [["gpu", "battery", "screen4k", "ssd2tb", "cellular", "premium", "budget_heavy"], "X_INTRODUCED_8_", "X_INTRODUCED_7_"]},
+    { "id" : "int_lin_eq", "args" : [[300, 400, 150, 600, 200, -1], ["X_INTRODUCED_5_", "X_INTRODUCED_4_", "X_INTRODUCED_3_", "X_INTRODUCED_2_", "X_INTRODUCED_1_", "price"], -800], "defines" : "price"},
     { "id" : "bool2int", "args" : ["cellular", "X_INTRODUCED_1_"], "defines" : "X_INTRODUCED_1_"},
     { "id" : "bool2int", "args" : ["gpu", "X_INTRODUCED_2_"], "defines" : "X_INTRODUCED_2_"},
     { "id" : "bool2int", "args" : ["battery", "X_INTRODUCED_3_"], "defines" : "X_INTRODUCED_3_"},
     { "id" : "bool2int", "args" : ["screen4k", "X_INTRODUCED_4_"], "defines" : "X_INTRODUCED_4_"},
     { "id" : "bool2int", "args" : ["ssd2tb", "X_INTRODUCED_5_"], "defines" : "X_INTRODUCED_5_"},
-    { "id" : "array_bool_and", "args" : [["screen4k", "gpu"], "premium"], "defines" : "premium"},
+    { "id" : "array_bool_and", "args" : [["gpu", "screen4k"], "premium"], "defines" : "premium"},
     { "id" : "int_lin_le_reif", "args" : ["X_INTRODUCED_6_", ["X_INTRODUCED_5_", "X_INTRODUCED_4_", "X_INTRODUCED_3_", "X_INTRODUCED_2_", "X_INTRODUCED_1_"], -1000, "budget_heavy"], "defines" : "budget_heavy"}
   ],
-  "output": ["gpu", "battery", "screen4k", "ssd2tb", "cellular"],
+  "output": ["gpu", "battery", "screen4k", "ssd2tb", "cellular", "price"],
   "solve": { "method" : "satisfy" },
   "version": "1.0"
 }

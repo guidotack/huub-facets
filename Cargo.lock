@@ -492,6 +492,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "huub-wasm"
+version = "100.1.0"
+dependencies = [
+ "flatzinc-serde",
+ "huub",
+ "rustc-hash",
+ "serde_json",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

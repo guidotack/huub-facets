@@ -1,0 +1,360 @@
+/* Facet panel styles, adapted from web/style.css and scoped under .facet-pane.
+   Generated/maintained alongside panel.js. */
+.facet-pane {
+  --card: #ffffff;
+  --ink: #1b1f24;
+  --muted: #6b7280;
+  --line: #e3e6ea;
+  --accent: #1c7ed6;
+  --accent-ink: #ffffff;
+  --facet: #2f9e44;
+  --true: #1c7ed6;
+  --false: #868e96;
+  --undet: #f08c00;
+  --danger: #e03131;
+  --radius: 10px;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.06), 0 6px 18px rgba(0, 0, 0, 0.05);
+  color: var(--ink);
+  font-size: 14px;
+  padding: 12px;
+  overflow: auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.facet-pane.busy {
+  opacity: 0.65;
+}
+
+.facet-pane .panel-section {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 14px 16px;
+}
+
+.facet-pane .panel-section h2 {
+  margin: 0 0 10px;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.facet-pane .panel-message {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: #fff4e6;
+  border: 1px solid #ffd8a8;
+  color: #b35309;
+  font-size: 0.9rem;
+}
+.facet-pane .panel-message.error {
+  background: #fff5f5;
+  border-color: #ffc9c9;
+  color: var(--danger);
+}
+
+.facet-pane .muted {
+  color: var(--muted);
+}
+
+.facet-pane .row {
+  display: flex;
+  align-items: center;
+}
+.facet-pane .row.gap {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+button {
+  font: inherit;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 7px;
+  cursor: pointer;
+  color: var(--ink);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+button:hover:not(:disabled) {
+  background: #f1f3f5;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+button.primary:hover:not(:disabled) {
+  background: #1971c2;
+}
+
+/* Characteristics — three panes (Open / Assumptions / Consequences) */
+.facet-pane .panes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.facet-pane .pane {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fcfcfd;
+  overflow: hidden;
+}
+.facet-pane .pane-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 12px;
+  background: #f1f3f5;
+  border-bottom: 1px solid var(--line);
+}
+.facet-pane .pane-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #495057;
+}
+.facet-pane .pane-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.facet-pane .pane-action {
+  margin-left: auto;
+  padding: 2px 10px;
+  font-size: 0.8rem;
+}
+.facet-pane .pane-body {
+  padding: 4px 12px;
+  min-height: 8px;
+}
+.facet-pane .pane-empty {
+  padding: 8px 0;
+  font-size: 0.85rem;
+}
+
+/* A single characteristic, in any pane */
+.facet-pane .char-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+.facet-pane .char-item:last-child {
+  border-bottom: none;
+}
+.facet-pane .char-item.is-nested {
+  padding: 4px 0;
+  border-bottom: none;
+}
+.facet-pane .assume-block {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+}
+.facet-pane .assume-block:last-child {
+  border-bottom: none;
+}
+.facet-pane .assume-block > .char-item.assumed {
+  padding: 3px 0;
+  border-bottom: none;
+}
+/* Consequences nested under an assumption: a single, subtle indent guide. */
+.facet-pane .consequences {
+  margin: 2px 0 2px 12px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+}
+.facet-pane .char-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.facet-pane .char-desc {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.facet-pane .char-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.facet-pane .assert-true,
+.facet-pane .assert-false {
+  padding: 3px 10px;
+  font-size: 0.85rem;
+}
+.facet-pane .assert-true {
+  color: var(--true);
+}
+.facet-pane .assert-false {
+  color: var(--false);
+}
+
+/* Value tags: "= true" for assumptions, "→ true" for consequences */
+.facet-pane .val {
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.facet-pane .val-set.is-true {
+  background: #e7f5ff;
+  color: var(--true);
+  border: 1px solid #a5d8ff;
+}
+.facet-pane .val-set.is-false {
+  background: #f1f3f5;
+  color: #495057;
+  border: 1px solid #dee2e6;
+}
+.facet-pane .val-set.is-bound {
+  background: #edf2ff;
+  color: #1c4fb8;
+  border: 1px solid #dbe4ff;
+  font-family: ui-monospace, monospace;
+}
+.facet-pane .val-forced {
+  font-weight: 500;
+}
+.facet-pane .val-forced.is-true {
+  color: var(--true);
+}
+.facet-pane .val-forced.is-false {
+  color: var(--false);
+}
+.facet-pane .val-forced.is-undet {
+  color: var(--undet);
+}
+.facet-pane .undo {
+  padding: 1px 8px;
+  font-size: 1rem;
+  line-height: 1;
+  color: var(--danger);
+  border-color: #ffc9c9;
+}
+
+/* Inline weights (Open pane) */
+.facet-pane .wt {
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  color: #495057;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: #f1f3f5;
+  white-space: nowrap;
+}
+.facet-pane .wt.muted {
+  background: none;
+  padding: 0;
+}
+.facet-pane .wt-slash {
+  opacity: 0.5;
+  margin: 0 1px;
+}
+.facet-pane .wt.dominant {
+  background: #ebfbee;
+  color: var(--facet);
+  font-weight: 600;
+}
+
+/* Chains */
+.facet-pane .chain-card {
+  padding: 6px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.facet-pane .chain-card:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.facet-pane .chain-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.facet-pane .chain-reading {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.facet-pane .chain-desc {
+  font-size: 0.82rem;
+  margin-bottom: 6px;
+}
+.facet-pane .numline {
+  position: relative;
+  height: 34px;
+  margin: 4px 6px 8px;
+}
+.facet-pane .numline-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 20px;
+  height: 6px;
+  background: #e9ecef;
+  border-radius: 3px;
+}
+.facet-pane .numline-fill {
+  position: absolute;
+  top: 20px;
+  height: 6px;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: left 0.25s ease, width 0.25s ease;
+}
+.facet-pane .numline-dot {
+  position: absolute;
+  top: 17px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  background: var(--accent);
+  border-radius: 50%;
+}
+.facet-pane .numline-end {
+  position: absolute;
+  top: 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.facet-pane .numline-end.left {
+  left: 0;
+}
+.facet-pane .numline-end.right {
+  right: 0;
+}
+.facet-pane .chain-controls {
+  font-size: 0.88rem;
+}
+.facet-pane .chain-slider {
+  flex: 1;
+  min-width: 100px;
+}
+.facet-pane .chain-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  min-width: 2.5ch;
+  text-align: right;
+}
+
+.facet-pane .site-footer {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 8px 32px 40px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}

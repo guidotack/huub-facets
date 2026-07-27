@@ -323,8 +323,12 @@ impl<I> IntSeqPrecedeChainBounds<I> {
 			i += 1;
 		}
 
-		// Hit boundary case, this will cause a conflict.
-		if (i as usize) < self.vars.len() {
+		// Hit boundary case, this will cause a conflict: the scan stopped at the
+		// last position that could still take value `k`, so that position is
+		// forced to it. `i > 0` guards the empty window (`first[k]` already past
+		// `last[k]`, so the loop never ran and there is no preceding position to
+		// force); without it the index underflows.
+		if i > 0 && (i as usize) < self.vars.len() {
 			self.vars[i as usize - 1].tighten_min(ctx, k, self.explain_lower(i as usize - 1, k))?;
 		}
 
@@ -399,8 +403,12 @@ where
 		}
 
 		// Check upper bound updates, only necessary for all elements in first,
-		// not all variables.
-		for (k, &t) in self.first.iter().enumerate() {
+		// not all variables. Value 0 is skipped: it has no predecessor to wait
+		// for, so there is no upper bound to repair, and `last[0]` is a
+		// permanent sentinel — `repair_upper(0)` would find an empty window and
+		// fall straight through to its boundary case. (The value-consistent
+		// propagator skips index 0 here for the same reason.)
+		for (k, &t) in self.first.iter().enumerate().skip(1) {
 			let i = ctx.trailed(t);
 			if ctx.trailed(self.first_val[i as usize]) == k as IntVal
 				&& self.vars[i as usize].max(ctx) < k as IntVal
@@ -839,8 +847,10 @@ impl<I> IntValuePrecedeChainValue<I> {
 			i += 1;
 		}
 
-		// Hit boundary case, this will cause a conflict.
-		if (i as usize) < self.vars.len() {
+		// Hit boundary case, this will cause a conflict. As in the bounds
+		// propagator, `i > 0` guards the empty window, where the loop never ran
+		// and there is no preceding position to force.
+		if i > 0 && (i as usize) < self.vars.len() {
 			self.propagate_min(ctx, i as usize - 1, k)?;
 			// Return Ok since the conflict is only detected during propagation
 			// (several domain elements are removed separately).
@@ -1091,6 +1101,61 @@ mod tests {
 			-1
 			0
 			1"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_seq_precede_chain_negative_first_var() {
+		// Regression: the first variable cannot take value 1, so it never
+		// becomes the first possible occurrence of a chain value and its
+		// `first_val` stays 0. Once search pushed its upper bound below zero,
+		// `propagate` asked to repair the upper bound of value *0* — whose
+		// window is empty by construction, since `last[0]` is a sentinel — and
+		// the boundary case then indexed `vars[-1]`, aborting the solver.
+		let mut slv = Solver::default();
+		let x0 = slv
+			.new_int_decision(IntSet::from_iter([-1..=0, 2..=2]))
+			.order_literals(LiteralStrategy::Eager)
+			.direct_literals(LiteralStrategy::Eager)
+			.view();
+		let x1 = slv
+			.new_int_decision(-1..=2)
+			.order_literals(LiteralStrategy::Eager)
+			.direct_literals(LiteralStrategy::Eager)
+			.view();
+		let x2 = slv
+			.new_int_decision(-1..=2)
+			.order_literals(LiteralStrategy::Eager)
+			.direct_literals(LiteralStrategy::Eager)
+			.view();
+
+		IntSeqPrecedeChainBounds::post(&mut slv, vec![x0, x1, x2]);
+		// Pinned exhaustively rather than by predicate: the fix skips a
+		// propagation, so completeness matters as much as soundness.
+		slv.expect_solutions(
+			&[x0, x1, x2],
+			expect![[r#"
+    -1, -1, -1
+    -1, -1, 0
+    -1, -1, 1
+    -1, 0, -1
+    -1, 0, 0
+    -1, 0, 1
+    -1, 1, -1
+    -1, 1, 0
+    -1, 1, 1
+    -1, 1, 2
+    0, -1, -1
+    0, -1, 0
+    0, -1, 1
+    0, 0, -1
+    0, 0, 0
+    0, 0, 1
+    0, 1, -1
+    0, 1, 0
+    0, 1, 1
+    0, 1, 2"#]],
 		);
 	}
 

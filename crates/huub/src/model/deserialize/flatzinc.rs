@@ -328,19 +328,20 @@ pub struct FlatZincModelMeta {
 	pub assumptions: Vec<(String, View<bool>)>,
 	/// Facet candidates collected from `huub_facet` constraints.
 	///
-	/// Each entry pairs a human-readable label (the FlatZinc identifier of the
-	/// variable, or the literal string `"true"`/`"false"` for static constants)
-	/// with the fully reified model-level Boolean view that the facet engine
+	/// Each entry carries a human-readable label (the author-supplied name, or
+	/// the FlatZinc identifier of the variable / the literal `"true"`/`"false"`
+	/// for static constants when no name was given), an optional description,
+	/// and the fully reified model-level Boolean view that the facet engine
 	/// should classify as a facet, forced, or undetermined.
 	///
 	/// The list preserves the order in which the `huub_facet` constraints (and
 	/// elements within each constraint) appeared in the FlatZinc instance, with
 	/// the union of all constraints de-duplicated by resolved view so that each
-	/// candidate is probed exactly once (the first label encountered wins).
-	pub facets: Vec<(String, View<bool>)>,
+	/// candidate is probed exactly once (the first entry encountered wins).
+	pub facets: Vec<FacetEntry<View<bool>>>,
 	/// Facet chains collected from `huub_facet_chain` constraints, in the order
 	/// they appeared in the FlatZinc instance.
-	pub facet_chains: Vec<FacetChain<View<bool>>>,
+	pub facet_chains: Vec<FacetChain<View<IntVal>>>,
 }
 
 /// Metadata produced when building a solver from a FlatZinc instance.
@@ -362,35 +363,67 @@ pub struct FlatZincSolverMeta {
 	/// Facet candidates collected from `huub_facet` constraints, lowered to
 	/// solver-level Boolean views.
 	///
-	/// See [`FlatZincModelMeta::facets`] for the semantics of the label and the
-	/// de-duplication of the candidate set.
-	pub facets: Vec<(String, solver::View<bool>)>,
+	/// See [`FlatZincModelMeta::facets`] for the semantics of the label, the
+	/// description, and the de-duplication of the candidate set.
+	pub facets: Vec<FacetEntry<solver::View<bool>>>,
 	/// Facet chains collected from `huub_facet_chain` constraints, lowered to
-	/// solver-level Boolean views.
+	/// solver-level integer views.
 	///
 	/// See [`FlatZincModelMeta::facet_chains`] for the semantics.
-	pub facet_chains: Vec<FacetChain<solver::View<bool>>>,
+	pub facet_chains: Vec<FacetChain<solver::View<IntVal>>>,
 }
 
-/// A facet chain collected from a `huub_facet_chain` constraint: the threshold
-/// encoding of an integer quantity, where rung `k` reifies `q <= base + k` and,
-/// in every solution, rung `k` implies rung `k + 1`.
+/// A facet chain collected from a `huub_facet_chain` constraint: the integer
+/// quantity `q` whose thresholds `q <= t` the facet engine explores by probing
+/// bounds on demand.
 ///
 /// Generic over the view type so the same shape serves both the model-level
 /// ([`FlatZincModelMeta::facet_chains`]) and solver-level
-/// ([`FlatZincSolverMeta::facet_chains`]) representations. The facet engine
-/// resolves it into the band of threshold values whose rungs are facets; see
-/// [`huub::facet::Chain`](crate::facet::Chain).
+/// ([`FlatZincSolverMeta::facet_chains`]) representations; `V` is the integer
+/// view type. The facet engine resolves it into the band of threshold values
+/// whose bounds are facets; see [`huub::facet::Chain`](crate::facet::Chain).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct FacetChain<V> {
-	/// A human-readable label for the encoded quantity (the FlatZinc identifier
-	/// of the integer variable).
+	/// A human-readable label for the encoded quantity: the author-supplied
+	/// `name` from the generating annotation, or the FlatZinc identifier of the
+	/// integer variable when the name is empty.
 	pub label: String,
-	/// The threshold of rung `0`: rung `k` reifies `q <= base + k`.
-	pub base: IntVal,
-	/// The chain rungs in ascending order; `rungs[k]` reifies `q <= base + k`.
-	pub rungs: Vec<V>,
+	/// A human-readable description of the chain, or the empty string if none
+	/// was supplied. Shown in the facet UI alongside the label.
+	pub description: String,
+	/// The integer quantity the chain encodes; bounds `q <= t` are minted from
+	/// it on demand during resolution.
+	pub q: V,
+	/// The lower bound of `q`'s declared domain: the bottom of the search
+	/// interval.
+	pub lb: IntVal,
+	/// The upper bound of `q`'s declared domain: the top of the search
+	/// interval.
+	pub ub: IntVal,
+}
+
+/// A facet candidate collected from a `huub_facet` constraint: a fully reified
+/// Boolean view together with the strings used to report it to a user.
+///
+/// Generic over the view type so the same shape serves both the model-level
+/// ([`FlatZincModelMeta::facets`]) and solver-level
+/// ([`FlatZincSolverMeta::facets`]) representations. The CLI and WASM
+/// front-ends turn it into a
+/// [`huub::facet::Candidate`](crate::facet::Candidate).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct FacetEntry<V> {
+	/// A human-readable label for the candidate: the author-supplied `name`
+	/// from the generating annotation, or the FlatZinc identifier of the
+	/// variable (or the literal `"true"`/`"false"` for a static constant) when
+	/// the name is empty.
+	pub label: String,
+	/// A human-readable description of the candidate, or the empty string if
+	/// none was supplied. Shown in the facet UI alongside the label.
+	pub description: String,
+	/// The fully reified Boolean view that the candidate tracks.
+	pub view: V,
 }
 
 /// Statistical information about the extraction process that creates a
@@ -447,10 +480,10 @@ pub(crate) struct FznModelBuilder<'a> {
 	/// Facet candidates collected from `huub_facet` constraints, in the order
 	/// in which they were encountered in the FlatZinc instance. The candidate
 	/// set is de-duplicated by resolved view in [`FznModelBuilder::finalize`].
-	facets: Vec<(String, View<bool>)>,
+	facets: Vec<FacetEntry<View<bool>>>,
 	/// Facet chains collected from `huub_facet_chain` constraints, in the order
 	/// they were encountered in the FlatZinc instance.
-	facet_chains: Vec<FacetChain<View<bool>>>,
+	facet_chains: Vec<FacetChain<View<IntVal>>>,
 }
 
 /// Trait that extends [`FlatZinc`] with Huub-specific functionality.
@@ -1154,6 +1187,19 @@ impl<'a> FznModelBuilder<'a> {
 		}
 	}
 
+	/// Extract a parameter string value from an [`Argument`] in a [`FlatZinc`]
+	/// instance. A [`FlatZincError::InvalidArgumentType`] will be returned if
+	/// the argument was not a string parameter.
+	fn arg_par_string<'b>(&self, arg: &'b Argument<FznIdent>) -> Result<&'b str, FlatZincError> {
+		match arg {
+			Argument::Literal(l) => self.par_string(l),
+			_ => Err(FlatZincError::InvalidArgumentType {
+				expected: "par string literal",
+				found: format!("{arg:?}"),
+			}),
+		}
+	}
+
 	/// Convert a Flatzinc `regular_int` constraint to a set of
 	/// [`Constraint::TableInt`] constraints.
 	fn convert_regular_to_tables(
@@ -1506,25 +1552,32 @@ impl<'a> FznModelBuilder<'a> {
 		let facets = self
 			.facets
 			.into_iter()
-			.filter_map(|(label, view)| {
-				let view = view.resolve_alias(&self.prb).into_inner();
-				seen.insert(view).then_some((label, view))
-			})
+			.filter_map(
+				|FacetEntry {
+				     label,
+				     description,
+				     view,
+				 }| {
+					let view = view.resolve_alias(&self.prb).into_inner();
+					seen.insert(view).then_some(FacetEntry {
+						label,
+						description,
+						view,
+					})
+				},
+			)
 			.collect();
-		// Resolve each chain rung's alias for the same reason, so a rung unified
-		// by a later constraint still tracks the right Boolean. Rungs are not
-		// de-duplicated: a chain is an ordered group, not a candidate set.
+		// Resolve the quantity's alias for the same reason, so a variable unified
+		// by a later constraint still tracks the right integer view.
 		let facet_chains = self
 			.facet_chains
 			.into_iter()
 			.map(|chain| FacetChain {
 				label: chain.label,
-				base: chain.base,
-				rungs: chain
-					.rungs
-					.into_iter()
-					.map(|view| view.resolve_alias(&self.prb).into_inner())
-					.collect(),
+				description: chain.description,
+				q: chain.q.resolve_alias(&self.prb).into_inner(),
+				lb: chain.lb,
+				ub: chain.ub,
 			})
 			.collect();
 		Ok((
@@ -1711,6 +1764,19 @@ impl<'a> FznModelBuilder<'a> {
 		}
 	}
 
+	/// Extract a parameter string value from a [`Literal`] in a [`FlatZinc`]
+	/// instance. A [`FlatZincError::InvalidArgumentType`] will be returned if
+	/// the argument was not a string parameter.
+	fn par_string<'b>(&self, lit: &'b Literal<FznIdent>) -> Result<&'b str, FlatZincError> {
+		match lit {
+			Literal::String(s) => Ok(s),
+			_ => Err(FlatZincError::InvalidArgumentType {
+				expected: "par string",
+				found: format!("{:?}", lit),
+			}),
+		}
+	}
+
 	/// Process the [`FlatZinc::constraints`] field and add [`Constraint`] items
 	/// to the [`Model`] to enforce the constraints.
 	pub(crate) fn post_constraints(&mut self) -> Result<(), FlatZincError> {
@@ -1851,13 +1917,20 @@ impl<'a> FznModelBuilder<'a> {
 					}
 				}
 				ConstraintIdent::Facet => {
-					let [arr] = c.args.as_slice() else {
-						return num_args_err(1);
+					// `huub_facet` comes in two forms: the legacy `[candidates]` and
+					// the current `[candidates, names, descriptions]`, where the two
+					// string arrays carry one author-supplied name and description per
+					// candidate. Both are accepted so hand-written instances stay valid.
+					let (arr, strings) = match c.args.as_slice() {
+						[arr] => (arr, None),
+						[arr, names, descriptions] => (arr, Some((names, descriptions))),
+						_ => return num_args_err(3),
 					};
 					// Resolve every element to a model-level Boolean view, pairing
-					// each view with a human-readable label that the facet engine and
-					// CLI can print. For variables we use the FlatZinc identifier; for
-					// static constants we keep the textual `true`/`false` value.
+					// each view with the label and description the facet engine and CLI
+					// can print. The label is the author-supplied name when non-empty,
+					// otherwise the FlatZinc identifier (or the textual `true`/`false`
+					// value for static constants).
 					//
 					// Unlike `huub_assume`, both `true` and `false` constants are
 					// retained rather than skipped: a constant candidate is a valid
@@ -1865,9 +1938,27 @@ impl<'a> FznModelBuilder<'a> {
 					// without probing, and dropping it silently would desynchronise the
 					// candidate list from the user-supplied array.
 					let arr = self.arg_array(arr)?;
+					let strings = strings
+						.map(|(names, descriptions)| {
+							let names = self.arg_array(names)?;
+							let descriptions = self.arg_array(descriptions)?;
+							if names.len() != arr.len() || descriptions.len() != arr.len() {
+								return Err(FlatZincError::InvalidArgumentType {
+									expected: "names/descriptions arrays matching the candidate array length",
+									found: format!(
+										"{} candidates, {} names, {} descriptions",
+										arr.len(),
+										names.len(),
+										descriptions.len()
+									),
+								});
+							}
+							Ok((names, descriptions))
+						})
+						.transpose()?;
 					self.facets.reserve(arr.len());
-					for l in arr {
-						let label = match l {
+					for (i, l) in arr.iter().enumerate() {
+						let fallback = match l {
 							Literal::Variable(v) => v.name.clone(),
 							Literal::Bool(b) => b.to_string(),
 							l => {
@@ -1877,36 +1968,63 @@ impl<'a> FznModelBuilder<'a> {
 								});
 							}
 						};
+						let (label, description) = match strings {
+							Some((names, descriptions)) => {
+								let name = self.par_string(&names[i])?;
+								let label = if name.is_empty() {
+									fallback
+								} else {
+									name.to_owned()
+								};
+								(label, self.par_string(&descriptions[i])?.to_owned())
+							}
+							None => (fallback, String::new()),
+						};
 						let view = self.lit_bool(l)?;
-						self.facets.push((label, view));
+						self.facets.push(FacetEntry {
+							label,
+							description,
+							view,
+						});
 					}
 				}
 				ConstraintIdent::FacetChain => {
-					let [x, offset, arr] = c.args.as_slice() else {
-						return num_args_err(3);
+					// huub_facet_chain(x, lb, ub, name, description): the integer
+					// quantity, its declared bounds (the search interval), and its
+					// labels. Thresholds `q <= t` are probed on demand during
+					// resolution — no rung array is materialised.
+					let [x, lb, ub, name, description] = c.args.as_slice() else {
+						return num_args_err(5);
 					};
 					// The encoded quantity is an integer variable; its FlatZinc
-					// identifier is the chain's human-readable label.
+					// identifier is the chain's fallback label.
 					let Argument::Literal(Literal::Variable(var)) = x else {
 						return Err(FlatZincError::InvalidArgumentType {
 							expected: "integer variable",
 							found: format!("{x:?}"),
 						});
 					};
-					let label = var.name.clone();
-					// `base` is the threshold of rung 0; rung `k` reifies
-					// `q <= base + k`. It comes from the generating annotation as a
-					// parameter, so the engine can report the band in value terms.
-					let base = self.arg_par_int(offset)?;
-					// The rungs are fully reified Booleans in ascending threshold
-					// order. As with `huub_facet`, the constraint is the "use" that
-					// keeps them alive through flattening.
-					let arr = self.arg_array(arr)?;
-					let mut rungs = Vec::with_capacity(arr.len());
-					for l in arr {
-						rungs.push(self.lit_bool(l)?);
-					}
-					self.facet_chains.push(FacetChain { label, base, rungs });
+					// The label is the author-supplied name when non-empty, otherwise
+					// the variable's FlatZinc identifier.
+					let name = self.arg_par_string(name)?;
+					let label = if name.is_empty() {
+						var.name.clone()
+					} else {
+						name.to_owned()
+					};
+					let description = self.arg_par_string(description)?.to_owned();
+					// The declared domain bounds the two binary searches; they come
+					// from the generating annotation (`lb(x)`/`ub(x)`) as parameters.
+					let lb = self.arg_par_int(lb)?;
+					let ub = self.arg_par_int(ub)?;
+					let q = self.arg_int(x)?;
+					self.facet_chains.push(FacetChain {
+						label,
+						description,
+						q,
+						lb,
+						ub,
+					});
 				}
 				ConstraintIdent::Bool2Int => {
 					let [b, i] = c.args.as_slice() else {
@@ -2618,7 +2736,8 @@ mod tests {
 
 	use crate::model::{
 		deserialize::flatzinc::{
-			AnnotationIdent, ConstraintIdent, FlatZincError, FznIdent, HuubFlatZinc, KnownIdent,
+			AnnotationIdent, ConstraintIdent, FacetEntry, FlatZincError, FznIdent, HuubFlatZinc,
+			KnownIdent,
 		},
 		view::{View, boolean::BoolView},
 	};
@@ -2648,11 +2767,39 @@ mod tests {
 		}
 	}
 
-	/// Build a `huub_facet` constraint over the given array of literals.
+	/// Build a legacy single-argument `huub_facet` constraint over the given
+	/// array of literals (no names or descriptions).
 	fn facet_constraint(elements: Vec<Literal<FznIdent>>) -> Constraint<FznIdent> {
 		Constraint {
 			id: FznIdent::from("huub_facet"),
 			args: vec![Argument::Array(elements)],
+			defines: None,
+			ann: Vec::new(),
+		}
+	}
+
+	/// Build a three-argument `huub_facet` constraint pairing each candidate
+	/// with an author-supplied name and description (the current front-end
+	/// form).
+	fn facet_constraint_named(
+		elements: Vec<Literal<FznIdent>>,
+		names: Vec<&str>,
+		descriptions: Vec<&str>,
+	) -> Constraint<FznIdent> {
+		let strings = |v: Vec<&str>| {
+			Argument::Array(
+				v.into_iter()
+					.map(|s| Literal::String(s.to_owned()))
+					.collect(),
+			)
+		};
+		Constraint {
+			id: FznIdent::from("huub_facet"),
+			args: vec![
+				Argument::Array(elements),
+				strings(names),
+				strings(descriptions),
+			],
 			defines: None,
 			ann: Vec::new(),
 		}
@@ -2670,18 +2817,23 @@ mod tests {
 		})
 	}
 
-	/// Build a `huub_facet_chain(x, offset, rung)` constraint.
+	/// Build a `huub_facet_chain(x, lb, ub, name, description)` constraint: the
+	/// integer quantity, its declared search bounds, and its labels.
 	fn facet_chain_constraint(
 		x: &Arc<Variable<FznIdent>>,
-		offset: i64,
-		rungs: Vec<Literal<FznIdent>>,
+		lb: i64,
+		ub: i64,
+		name: &str,
+		description: &str,
 	) -> Constraint<FznIdent> {
 		Constraint {
 			id: FznIdent::from("huub_facet_chain"),
 			args: vec![
 				Argument::Literal(Literal::Variable(Arc::clone(x))),
-				Argument::Literal(Literal::Int(offset)),
-				Argument::Array(rungs),
+				Argument::Literal(Literal::Int(lb)),
+				Argument::Literal(Literal::Int(ub)),
+				Argument::Literal(Literal::String(name.to_owned())),
+				Argument::Literal(Literal::String(description.to_owned())),
 			],
 			defines: None,
 			ann: Vec::new(),
@@ -2711,7 +2863,9 @@ mod tests {
 	/// Lower a FlatZinc instance and return the facet candidates collected into
 	/// [`FlatZincModelMeta::facets`], so the front-end plumbing of `huub_facet`
 	/// can be inspected directly.
-	fn lower_facets(fzn: &FlatZinc<FznIdent>) -> Result<Vec<(String, View<bool>)>, FlatZincError> {
+	fn lower_facets(
+		fzn: &FlatZinc<FznIdent>,
+	) -> Result<Vec<FacetEntry<View<bool>>>, FlatZincError> {
 		fzn.lower().to_model().map(|(_, meta)| meta.facets)
 	}
 
@@ -2721,7 +2875,7 @@ mod tests {
 		lower_facets(fzn)
 			.expect("lowering succeeds")
 			.into_iter()
-			.map(|(label, _)| label)
+			.map(|e| e.label)
 			.collect()
 	}
 
@@ -2854,33 +3008,42 @@ mod tests {
 
 	#[test]
 	fn facet_chain_handler_records_the_chain() {
-		// `huub_facet_chain(viol, 0, [r0, r1, r2])` records one chain: the label
-		// of the encoded quantity, the base offset, and the rungs in order.
+		// `huub_facet_chain(viol, 0, 2, "", "")` records one chain over `viol`:
+		// its label (the variable identifier) and its search bounds.
 		let viol = int_var("viol", 0, 2);
-		let (r0, r1, r2) = (bool_var("r0"), bool_var("r1"), bool_var("r2"));
 		let fzn = instance(
-			vec![
-				Arc::clone(&viol),
-				Arc::clone(&r0),
-				Arc::clone(&r1),
-				Arc::clone(&r2),
-			],
-			vec![facet_chain_constraint(
-				&viol,
-				0,
-				vec![
-					Literal::Variable(r0),
-					Literal::Variable(r1),
-					Literal::Variable(r2),
-				],
-			)],
+			vec![Arc::clone(&viol)],
+			vec![facet_chain_constraint(&viol, 0, 2, "", "")],
 		);
 		let (_, meta) = fzn.lower().to_model().expect("lowering succeeds");
 		assert_eq!(meta.facet_chains.len(), 1);
 		let chain = &meta.facet_chains[0];
 		assert_eq!(chain.label, "viol");
-		assert_eq!(chain.base, 0);
-		assert_eq!(chain.rungs.len(), 3);
+		assert_eq!(chain.lb, 0);
+		assert_eq!(chain.ub, 2);
+		// An empty name leaves the description empty too.
+		assert_eq!(chain.description, "");
+	}
+
+	#[test]
+	fn facet_chain_named_strings_override_label_and_carry_description() {
+		// As for `huub_facet`, a non-empty name overrides the variable identifier
+		// and the description rides alongside.
+		let viol = int_var("viol", 0, 2);
+		let fzn = instance(
+			vec![Arc::clone(&viol)],
+			vec![facet_chain_constraint(
+				&viol,
+				0,
+				2,
+				"collisions",
+				"colliding pairs (0 = all-different)",
+			)],
+		);
+		let (_, meta) = fzn.lower().to_model().expect("lowering succeeds");
+		let chain = &meta.facet_chains[0];
+		assert_eq!(chain.label, "collisions");
+		assert_eq!(chain.description, "colliding pairs (0 = all-different)");
 	}
 
 	#[test]
@@ -2901,6 +3064,29 @@ mod tests {
 			])],
 		);
 		assert_eq!(facet_labels(&fzn), ["screen4k", "gpu", "battery"]);
+	}
+
+	#[test]
+	fn facet_named_strings_override_label_and_carry_description() {
+		// A non-empty name overrides the FlatZinc variable name (which MiniZinc may
+		// rename or unify away); an empty name falls back to it. Both forms carry
+		// their description through unchanged.
+		let (gpu, premium) = (bool_var("gpu"), bool_var("premium"));
+		let fzn = instance(
+			vec![Arc::clone(&gpu), Arc::clone(&premium)],
+			vec![facet_constraint_named(
+				vec![Literal::Variable(gpu), Literal::Variable(premium)],
+				vec!["", "premium combo"],
+				vec!["discrete GPU", "GPU and 4K display together"],
+			)],
+		);
+		let facets = lower_facets(&fzn).expect("lowering succeeds");
+		// Empty name -> the variable identifier.
+		assert_eq!(facets[0].label, "gpu");
+		assert_eq!(facets[0].description, "discrete GPU");
+		// Non-empty name -> overrides the variable identifier "premium".
+		assert_eq!(facets[1].label, "premium combo");
+		assert_eq!(facets[1].description, "GPU and 4K display together");
 	}
 
 	#[test]
@@ -2956,10 +3142,10 @@ mod tests {
 			])],
 		);
 		let facets = lower_facets(&fzn).expect("lowering succeeds");
-		let labels: Vec<_> = facets.iter().map(|(label, _)| label.as_str()).collect();
+		let labels: Vec<_> = facets.iter().map(|e| e.label.as_str()).collect();
 		assert_eq!(labels, ["a", "true", "false"]);
-		assert_eq!(facets[1].1, View(BoolView::Const(true)));
-		assert_eq!(facets[2].1, View(BoolView::Const(false)));
+		assert_eq!(facets[1].view, View(BoolView::Const(true)));
+		assert_eq!(facets[2].view, View(BoolView::Const(false)));
 	}
 
 	#[test]

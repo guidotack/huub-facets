@@ -1,0 +1,28 @@
+{
+  "scenarios": [
+    {
+      "id": "capacity",
+      "name": "Capacity packing",
+      "blurb": "Six customers, three vans; one heavy customer makes the packing tight.",
+      "fzn": "assets/vrp.fzn.json",
+      "geom": "assets/vrp.geom.json",
+      "tip": "Click “Compute weights” to find the dominant characteristic — same_36. Assert it true: customers 3 and 6 fill van 1, forcing heavy_by_v1 and cross_16. Then bound total_distance ≤ 46 to watch the fleet collapse to two vans."
+    },
+    {
+      "id": "timewindows",
+      "name": "Tight schedules",
+      "blurb": "Generous vans, but tight overlapping time windows — the schedule is what binds.",
+      "fzn": "assets/timewindows.fzn.json",
+      "geom": "assets/timewindows.geom.json",
+      "tip": "Capacity is irrelevant here — time binds. No van can reach customers 1 and 2 in both their morning windows, so split_12, first_1 and first_2 are already forced, and the 2→5 parcel forces same_25. What's still open: assert early_6 = true to rush the late customer and watch the makespan band shrink from 60 to 55."
+    },
+    {
+      "id": "sync",
+      "name": "Coupled deliveries",
+      "blurb": "Two pickup→delivery parcels, each too heavy to combine with the other.",
+      "fzn": "assets/sync.fzn.json",
+      "geom": "assets/sync.geom.json",
+      "tip": "Two parcels (1→4 and 2→5) are each too heavy to share a van, so couple_12 is impossible and same_14, same_25 are forced. Click “Compute weights” to find the dominant knob — same_36. Assert it true: grouping the free customers 3 and 6 overflows the big vans, forcing the small van out (vehicles_used → 3) and pinning total_distance at 66."
+    }
+  ]
+}

@@ -21,7 +21,7 @@ use tracing::warn;
 
 #[cfg(feature = "flatzinc")]
 use crate::model::deserialize::flatzinc::{
-	FacetChain, FlatZincError, FlatZincLowerData, FlatZincModelMeta, FlatZincSolverMeta,
+	FacetChain, FacetEntry, FlatZincError, FlatZincLowerData, FlatZincModelMeta, FlatZincSolverMeta,
 };
 use crate::{
 	IntSet, IntVal,
@@ -698,21 +698,28 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 		let facets = meta
 			.facets
 			.into_iter()
-			.map(|(label, view)| (label, map.get(&mut slv, view)))
+			.map(
+				|FacetEntry {
+				     label,
+				     description,
+				     view,
+				 }| FacetEntry {
+					label,
+					description,
+					view: map.get(&mut slv, view),
+				},
+			)
 			.collect();
-		// Lower each chain's rungs to solver views, preserving order and the
-		// base offset that maps rung index to threshold value.
+		// Lower each chain's quantity to a solver integer view, carrying its
+		// search bounds through unchanged.
 		let mut facet_chains = Vec::with_capacity(meta.facet_chains.len());
 		for chain in meta.facet_chains {
-			let rungs = chain
-				.rungs
-				.into_iter()
-				.map(|view| map.get(&mut slv, view))
-				.collect();
 			facet_chains.push(FacetChain {
 				label: chain.label,
-				base: chain.base,
-				rungs,
+				description: chain.description,
+				q: map.get(&mut slv, chain.q),
+				lb: chain.lb,
+				ub: chain.ub,
 			});
 		}
 		Ok((
