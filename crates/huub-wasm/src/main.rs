@@ -1,0 +1,721 @@
+//! WebAssembly bindings for Huub's facet exploration: a headless facet-session
+//! API exposed over a small C ABI for the browser-based facet demo
+//! (`docs/design/facet-web-demo.md`).
+//!
+//! The crate drives the shared [`huub::facet::Session`] state machine — the
+//! same one the `huub facet` CLI uses — from JavaScript. Because the
+//! WebAssembly boundary is single-threaded and cannot use `wasm-bindgen` on the
+//! Emscripten target, the interface is deliberately minimal: there is **one**
+//! global session, and three exported C functions move JSON strings across the
+//! boundary.
+//!
+//! - [`huub_init`] takes a FlatZinc-JSON model, lowers it, and builds the
+//!   global session, returning its initial classification.
+//! - [`huub_command`] dispatches a JSON command (`list`, `weights`, `assert`,
+//!   `assertChain`, `withdraw`, `reset`, `solution`) against that session and
+//!   returns the result as JSON.
+//! - [`huub_free`] releases a string returned by either of the above.
+//!
+//! Every returned string is a heap-allocated C string the caller must release
+//! with [`huub_free`]. Errors are returned in-band as `{"error": "…"}` rather
+//! than through the C ABI, so the JavaScript side never has to inspect a return
+//! code.
+//!
+//! ## Why a `bin` (not a `cdylib`)
+//!
+//! The crate is built as an **executable with an empty `main`** so Emscripten
+//! emits its JavaScript loader (`huub_wasm.js`) next to the module
+//! (`huub_wasm.wasm`); the session functions are reached through the exported C
+//! ABI after the runtime initialises, not through `main`. Building as a
+//! `cdylib` fails to link on `wasm32-unknown-emscripten` (the C runtime startup
+//! expects a `main`), and a bare `.wasm` would not get the JS glue. See the
+//! crate README for the full build recipe.
+
+use std::{
+	cell::RefCell,
+	ffi::{CStr, CString},
+	os::raw::c_char,
+};
+
+use flatzinc_serde::{FlatZinc, Literal, NamedRef, Variable, helpers::ArcKey};
+use huub::{
+	facet::{Candidate, Chain, Class, Session, Weight},
+	model::deserialize::flatzinc::{FlatZincSolverMeta, FznIdent, HuubFlatZinc},
+	solver::{AnyView, Solution, Solver, Status, Valuation, Value},
+};
+use rustc_hash::FxHashMap;
+use serde_json::{Value as Json, json};
+
+/// Mapping from FlatZinc identifiers to the solver views holding their values,
+/// kept to read a solution's output variables. This is the type of
+/// [`FlatZincSolverMeta::names`].
+type Names = FxHashMap<ArcKey<Variable<FznIdent>>, AnyView>;
+
+/// The global facet session plus the data needed to render solutions.
+///
+/// One instance lives behind [`SESSION`]; [`huub_init`] replaces it and every
+/// command in [`huub_command`] reads or mutates it.
+struct WasmSession {
+	/// The shared headless state machine: solver, candidates, chains, and the
+	/// per-depth report caches.
+	inner: Session,
+	/// The parsed FlatZinc instance, kept to render a solution's output
+	/// variables.
+	fzn: FlatZinc<FznIdent>,
+	/// Mapping from FlatZinc identifiers to solver views, used with `fzn` to
+	/// read a solution.
+	names: Names,
+}
+
+thread_local! {
+	/// The single facet session. The WebAssembly boundary is single-threaded, so
+	/// a thread-local cell is the whole of the concurrency story.
+	static SESSION: RefCell<Option<WasmSession>> = const { RefCell::new(None) };
+}
+
+/// Entry point required so Emscripten emits its JavaScript loader; the session
+/// API is reached through the exported C functions after the module has
+/// initialised, not through `main`.
+fn main() {}
+
+/// Initialise (or replace) the global facet session from a FlatZinc-JSON model
+/// and return its initial classification as a JSON string.
+///
+/// On success the returned object is the [`state`](state_json) of the session
+/// under the empty stack, with an added `"ok": true`. A parse or lowering
+/// failure returns `{"error": "…"}`. The returned pointer is owned by the
+/// caller, who must release it with [`huub_free`].
+///
+/// # Safety
+/// `fzn_json` must point to a valid, NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn huub_init(fzn_json: *const c_char) -> *mut c_char {
+	// SAFETY: forwarded to the caller's contract on `fzn_json`.
+	unsafe { json_response(fzn_json, init) }
+}
+
+/// Dispatch a JSON command against the global facet session and return the
+/// result as a JSON string.
+///
+/// The command is an object with a `"cmd"` field; see [`dispatch`] for the
+/// recognised commands and their shapes. The returned pointer is owned by the
+/// caller, who must release it with [`huub_free`].
+///
+/// # Safety
+/// `cmd_json` must point to a valid, NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn huub_command(cmd_json: *const c_char) -> *mut c_char {
+	// SAFETY: forwarded to the caller's contract on `cmd_json`.
+	unsafe { json_response(cmd_json, dispatch) }
+}
+
+/// Free a C string previously returned by [`huub_init`] or [`huub_command`].
+///
+/// # Safety
+/// `ptr` must be a pointer returned by one of those functions, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn huub_free(ptr: *mut c_char) {
+	if !ptr.is_null() {
+		// SAFETY: `ptr` was produced by `CString::into_raw` in `json_response`.
+		drop(unsafe { CString::from_raw(ptr) });
+	}
+}
+
+/// Read a C string input, run `build` over it, and return its JSON result as a
+/// freshly allocated C string. The shared marshalling behind both exported
+/// entry points.
+///
+/// # Safety
+/// `input` must point to a valid, NUL-terminated UTF-8 C string.
+unsafe fn json_response(input: *const c_char, build: impl FnOnce(&str) -> Json) -> *mut c_char {
+	// SAFETY: the caller guarantees `input` is a valid NUL-terminated string.
+	let input = unsafe { CStr::from_ptr(input) }
+		.to_string_lossy()
+		.into_owned();
+	let out = build(&input).to_string();
+	CString::new(out)
+		.unwrap_or_else(|_| CString::new(r#"{"error":"nul byte in output"}"#).unwrap())
+		.into_raw()
+}
+
+/// Parse a FlatZinc-JSON model, lower it, build the global session, and return
+/// its initial state (plus `"ok": true`).
+fn init(fzn_json: &str) -> Json {
+	let fzn: FlatZinc<FznIdent> = match serde_json::from_str(fzn_json) {
+		Ok(fzn) => fzn,
+		Err(err) => return json!({ "error": format!("invalid FlatZinc JSON: {err}") }),
+	};
+	let (solver, meta): (Solver, FlatZincSolverMeta) = match fzn.lower().to_solver() {
+		Ok(pair) => pair,
+		Err(err) => return json!({ "error": err.to_string() }),
+	};
+	let FlatZincSolverMeta {
+		facets,
+		facet_chains,
+		names,
+		..
+	} = meta;
+	let candidates: Vec<Candidate> = facets
+		.into_iter()
+		.map(|f| Candidate {
+			label: f.label,
+			description: f.description,
+			view: f.view,
+		})
+		.collect();
+	let chains: Vec<Chain> = facet_chains
+		.into_iter()
+		.map(|c| Chain {
+			label: c.label,
+			description: c.description,
+			q: c.q,
+			lb: c.lb,
+			ub: c.ub,
+		})
+		.collect();
+	let wasm = WasmSession {
+		inner: Session::new(solver, candidates, chains),
+		fzn,
+		names,
+	};
+	let mut state = state_json(&wasm);
+	state["ok"] = json!(true);
+	SESSION.with(|cell| *cell.borrow_mut() = Some(wasm));
+	state
+}
+
+/// Dispatch a JSON command against the global session.
+///
+/// Recognised commands (`{"cmd": …}` with the listed extra fields):
+/// - `list` — the current [`state`](state_json).
+/// - `weights` with optional `"which": [index, …]` — both-polarity facet
+///   weights, sorted most-restrictive first.
+/// - `assert` with `"index": int` and optional `"value": bool` (default `true`)
+///   — assert a facet; on success returns `{"ok", "removed", "state"}`.
+/// - `assertChain` with `"label": string`, `"le": bool`, `"threshold": int` —
+///   bound a chain's quantity; returns `{"ok", "removed", "state"}`.
+/// - `withdraw` / `reset` — pop the last assertion / clear the stack; returns
+///   `{"ok", "state"}`.
+/// - `solution` — a representative solution's output variables.
+fn dispatch(cmd_json: &str) -> Json {
+	let cmd: Json = match serde_json::from_str(cmd_json) {
+		Ok(cmd) => cmd,
+		Err(err) => return json!({ "error": format!("invalid command JSON: {err}") }),
+	};
+	let name = cmd.get("cmd").and_then(Json::as_str).unwrap_or_default();
+	SESSION.with(|cell| {
+		let mut guard = cell.borrow_mut();
+		let Some(session) = guard.as_mut() else {
+			return json!({ "error": "no session; call init first" });
+		};
+		match name {
+			"list" => state_json(session),
+			"weights" => match parse_indices(&cmd) {
+				Ok(which) => weights_json(session, &which),
+				Err(err) => json!({ "error": err }),
+			},
+			"assert" => {
+				let Some(index) = cmd.get("index").and_then(Json::as_u64) else {
+					return json!({ "error": "assert requires an integer \"index\"" });
+				};
+				let value = cmd.get("value").and_then(Json::as_bool).unwrap_or(true);
+				match session.inner.assert(index as usize, value) {
+					Ok(()) => json!({
+						"ok": true,
+						"removed": removed_json(session),
+						"state": state_json(session),
+					}),
+					Err(err) => json!({ "error": err }),
+				}
+			}
+			"assertChain" => {
+				let label = cmd.get("label").and_then(Json::as_str);
+				let le = cmd.get("le").and_then(Json::as_bool);
+				let threshold = cmd.get("threshold").and_then(Json::as_i64);
+				let (Some(label), Some(le), Some(threshold)) = (label, le, threshold) else {
+					return json!({
+						"error": "assertChain requires \"label\" (string), \"le\" (bool), and \"threshold\" (int)"
+					});
+				};
+				match session.inner.assert_chain(label, le, threshold) {
+					Ok(()) => json!({
+						"ok": true,
+						"removed": removed_json(session),
+						"state": state_json(session),
+					}),
+					Err(err) => json!({ "error": err }),
+				}
+			}
+			"withdraw" => match session.inner.withdraw() {
+				Ok(()) => json!({ "ok": true, "state": state_json(session) }),
+				Err(err) => json!({ "error": err }),
+			},
+			"reset" => {
+				session.inner.reset();
+				json!({ "ok": true, "state": state_json(session) })
+			}
+			"solution" => solution_json(session),
+			other => json!({ "error": format!("unknown command \"{other}\"") }),
+		}
+	})
+}
+
+/// Read an optional `"which": [index, …]` array of candidate indices from a
+/// command, defaulting to an empty list. Rejects non-array or non-integer
+/// entries.
+fn parse_indices(cmd: &Json) -> Result<Vec<usize>, String> {
+	let Some(which) = cmd.get("which") else {
+		return Ok(Vec::new());
+	};
+	let array = which
+		.as_array()
+		.ok_or_else(|| "\"which\" must be an array of candidate indices".to_owned())?;
+	array
+		.iter()
+		.map(|v| {
+			v.as_u64()
+				.map(|i| i as usize)
+				.ok_or_else(|| "\"which\" entries must be non-negative integers".to_owned())
+		})
+		.collect()
+}
+
+/// The current classification of the session, as a JSON object: the facets, the
+/// candidates forced or undetermined (with their class), and the chains' ranges
+/// and facet bands.
+fn state_json(session: &WasmSession) -> Json {
+	let report = session.inner.current();
+	let candidates = session.inner.candidates();
+	let facets: Vec<Json> = report
+		.facets
+		.iter()
+		.map(|&i| {
+			json!({ "index": i, "label": candidates[i].label, "description": candidates[i].description })
+		})
+		.collect();
+	// Every non-facet candidate, paired with why it is not a facet.
+	let forced: Vec<Json> = report
+		.classes
+		.iter()
+		.filter(|&&(_, class)| class != Class::Facet)
+		.map(|&(i, class)| {
+			json!({ "index": i, "label": candidates[i].label, "description": candidates[i].description, "class": class_name(class) })
+		})
+		.collect();
+	let chains: Vec<Json> = session
+		.inner
+		.chains()
+		.iter()
+		.enumerate()
+		.map(|(c, def)| {
+			let report = &session.inner.current_chains()[c];
+			json!({
+				"label": def.label,
+				"description": def.description,
+				"feasible": report.feasible,
+				"interrupted": report.interrupted,
+				"range": report.range.map(|(lo, hi)| [lo, hi]),
+				"band": report.band.map(|(lo, hi)| [lo, hi]),
+				// The quantity is pinned to one value: a feasible chain with a known
+				// range but no facet band.
+				"determined": report.feasible
+					&& !report.interrupted
+					&& report.range.is_some()
+					&& report.band.is_none(),
+			})
+		})
+		.collect();
+	json!({
+		"feasible": report.feasible,
+		"candidates": candidates.len(),
+		"facets": facets,
+		"forced": forced,
+		"chains": chains,
+	})
+}
+
+/// The facets the most recent assertion removed, grouped by why each one left
+/// the set. Empty groups for an empty stack.
+fn removed_json(session: &WasmSession) -> Json {
+	let candidates = session.inner.candidates();
+	let group = |indices: &[usize]| -> Vec<Json> {
+		indices
+			.iter()
+			.map(|&i| {
+					json!({ "index": i, "label": candidates[i].label, "description": candidates[i].description })
+				})
+			.collect()
+	};
+	match session.inner.removal_breakdown() {
+		Some(breakdown) => json!({
+			"cautious": group(&breakdown.cautious),
+			"nonBrave": group(&breakdown.non_brave),
+			"undetermined": group(&breakdown.undetermined),
+		}),
+		None => json!({ "cautious": [], "nonBrave": [], "undetermined": [] }),
+	}
+}
+
+/// Weigh the facets in `which` (or every current facet when empty) in both
+/// polarities and return them sorted most-restrictive first. Validates that
+/// each requested index is a current facet, mirroring the CLI's error messages.
+fn weights_json(session: &mut WasmSession, which: &[usize]) -> Json {
+	if !session.inner.current().feasible {
+		return json!({ "error": "the model is infeasible under the current assumptions" });
+	}
+	for &index in which {
+		if index >= session.inner.candidates().len() {
+			return json!({ "error": format!("no candidate with index {index}") });
+		}
+		if !session.inner.current().facets.contains(&index) {
+			let label = &session.inner.candidates()[index].label;
+			return json!({ "error": format!("candidate [{index}] {label} is not a current facet") });
+		}
+	}
+	let mut weights = session.inner.weigh(which);
+	// Most restrictive first, ranked by the true-polarity weight; ties fall back
+	// to candidate order so the output is reproducible (matching the CLI).
+	weights.sort_by(|&(ai, at, _), &(bi, bt, _)| {
+		weight_rank(bt).cmp(&weight_rank(at)).then(ai.cmp(&bi))
+	});
+	let candidates = session.inner.candidates();
+	let facets: Vec<Json> = weights
+		.iter()
+		.map(|&(index, assert_true, assert_false)| {
+			json!({
+				"index": index,
+				"label": candidates[index].label,
+				"description": candidates[index].description,
+				"true": weight_json(assert_true),
+				"false": weight_json(assert_false),
+			})
+		})
+		.collect();
+	json!({ "facets": facets })
+}
+
+/// A representative solution under the current assumptions: an object mapping
+/// each output variable or array to its value(s). Returns `{"feasible": false}`
+/// when unsatisfiable or `{"error": …}` when interrupted.
+fn solution_json(session: &mut WasmSession) -> Json {
+	// Borrow the rendering context out of the session so the solution callback
+	// can hold it while the solver is borrowed mutably for the solve.
+	let fzn = &session.fzn;
+	let names = &session.names;
+	let mut outputs = serde_json::Map::new();
+	// Also render the solution as a standard FlatZinc solution stream
+	// (`name = value;` lines terminated by `----------`), so a frontend can feed
+	// it to MiniZinc's `solns2out` (`--ozn-file`) to render the model's output
+	// items and `ide/vis.mzn` visualisations. Mirrors huub-cli's `SolutionWrap`.
+	let mut fzn_text = String::new();
+	let status = session.inner.solve_current(|sol| {
+		for named in &fzn.output {
+			match named {
+				NamedRef::Variable(var) => {
+					let value = names[&var.cloned_key()].val(sol);
+					fzn_text.push_str(&format!("{} = {};\n", var.name, value));
+					let _ = outputs.insert(var.name.clone(), value_to_json(value));
+				}
+				NamedRef::Array(arr) => {
+					let values: Vec<Json> = arr
+						.contents
+						.iter()
+						.map(|lit| literal_to_json(lit, names, sol))
+						.collect();
+					let _ = outputs.insert(arr.name.clone(), Json::Array(values));
+					let rendered: Vec<String> = arr
+						.contents
+						.iter()
+						.map(|lit| literal_to_fzn(lit, names, sol))
+						.collect();
+					fzn_text.push_str(&format!("{} = [{}];\n", arr.name, rendered.join(",")));
+				}
+			}
+		}
+		fzn_text.push_str("----------\n");
+	});
+	match status {
+		Status::Satisfied => json!({ "feasible": true, "outputs": outputs, "fzn": fzn_text }),
+		Status::Unsatisfiable => {
+			json!({ "feasible": false, "error": "no solution under the current assumptions" })
+		}
+		Status::Unknown | Status::Complete => {
+			json!({ "error": "the solution search was interrupted" })
+		}
+	}
+}
+
+/// Convert a solver [`Value`] to its JSON form.
+fn value_to_json(value: Value) -> Json {
+	match value {
+		Value::Bool(b) => json!(b),
+		Value::Int(i) => json!(i),
+	}
+}
+
+/// Convert a FlatZinc output literal to its JSON value, resolving a variable
+/// against the solution. Constants pass through; the rarer set and string
+/// literals (which the demo's numeric outputs never produce) are rendered as
+/// strings.
+fn literal_to_json(lit: &Literal<FznIdent>, names: &Names, sol: Solution<'_>) -> Json {
+	match lit {
+		Literal::Int(i) => json!(i),
+		Literal::Float(f) => json!(f),
+		Literal::Bool(b) => json!(b),
+		Literal::Variable(var) => value_to_json(names[&var.cloned_key()].val(sol)),
+		Literal::IntSet(is) => json!(
+			is.into_iter()
+				.map(|r| format!("{}..{}", r.start(), r.end()))
+				.collect::<Vec<_>>()
+				.join(" union ")
+		),
+		Literal::FloatSet(fs) => json!(
+			fs.into_iter()
+				.map(|r| format!("{}..{}", r.start(), r.end()))
+				.collect::<Vec<_>>()
+				.join(" union ")
+		),
+		Literal::String(s) => json!(s),
+	}
+}
+
+/// Render a FlatZinc output literal as FlatZinc solution-stream text, resolving
+/// a variable against the solution. Mirrors huub-cli's
+/// `SolutionWrap::print_lit`.
+fn literal_to_fzn(lit: &Literal<FznIdent>, names: &Names, sol: Solution<'_>) -> String {
+	match lit {
+		Literal::Int(i) => format!("{i}"),
+		Literal::Float(f) => format!("{f}"),
+		Literal::Bool(b) => format!("{b}"),
+		Literal::Variable(var) => format!("{}", names[&var.cloned_key()].val(sol)),
+		Literal::IntSet(is) => is
+			.into_iter()
+			.map(|r| format!("{}..{}", r.start(), r.end()))
+			.collect::<Vec<_>>()
+			.join(" union "),
+		Literal::FloatSet(fs) => fs
+			.into_iter()
+			.map(|r| format!("{}..{}", r.start(), r.end()))
+			.collect::<Vec<_>>()
+			.join(" union "),
+		Literal::String(s) => s.clone(),
+	}
+}
+
+/// Render a [`Weight`] as JSON: its number, or `null` when unknown.
+fn weight_json(weight: Weight) -> Json {
+	match weight {
+		Weight::Exact(removed) => json!(removed),
+		Weight::Unknown => Json::Null,
+	}
+}
+
+/// The sort key for a [`Weight`]: a known weight ranks by its value; an unknown
+/// weight ranks lowest, so unweighable facets trail the ranked ones.
+fn weight_rank(weight: Weight) -> usize {
+	match weight {
+		Weight::Exact(removed) => removed,
+		Weight::Unknown => 0,
+	}
+}
+
+/// The JSON name of a candidate [`Class`].
+fn class_name(class: Class) -> &'static str {
+	match class {
+		Class::Facet => "Facet",
+		Class::ForcedTrue => "ForcedTrue",
+		Class::ForcedFalse => "ForcedFalse",
+		Class::Undetermined => "Undetermined",
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{Value as Json, json};
+
+	use super::{dispatch, init};
+
+	/// Initialise the global session over the VRP fixture (the same instance
+	/// the `examples/vrp-facets` demo and the native `huub facet` transcripts
+	/// use).
+	fn init_vrp() -> Json {
+		init(include_str!("../tests/vrp.fzn.json"))
+	}
+
+	/// The labels in a `facets`/`forced` array, in order.
+	fn labels(array: &Json) -> Vec<String> {
+		array
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|e| e["label"].as_str().unwrap().to_owned())
+			.collect()
+	}
+
+	#[test]
+	fn init_classifies_the_vrp_facets() {
+		let state = init_vrp();
+		assert_eq!(state["ok"], json!(true));
+		assert_eq!(state["feasible"], json!(true));
+		assert_eq!(state["candidates"], json!(8));
+		// The seven facets match the native `huub facet --list` transcript.
+		assert_eq!(
+			labels(&state["facets"]),
+			[
+				"use_v3",
+				"same_14",
+				"same_36",
+				"heavy_by_v1",
+				"cross_16",
+				"early_5",
+				"first_2"
+			]
+		);
+		// The author-supplied descriptions cross the C-ABI alongside the labels.
+		let facets = state["facets"].as_array().unwrap();
+		let use_v3 = facets.iter().find(|f| f["label"] == "use_v3").unwrap();
+		assert_eq!(use_v3["description"], json!("the small van is used at all"));
+		// `same_25` is forced true (the synchronisation makes it cautious), and its
+		// description rides along on the forced entry too.
+		let forced = &state["forced"];
+		assert!(forced.as_array().unwrap().iter().any(|e| {
+			e["label"] == json!("same_25")
+				&& e["class"] == json!("ForcedTrue")
+				&& e["description"] == json!("the parcel's two ends share a van")
+		}));
+		// The two chains and their bands.
+		let chains = state["chains"].as_array().unwrap();
+		let dist = chains
+			.iter()
+			.find(|c| c["label"] == "total_distance")
+			.unwrap();
+		assert_eq!(dist["range"], json!([42, 84]));
+		assert_eq!(dist["band"], json!([42, 83]));
+		assert_eq!(
+			dist["description"],
+			json!("total Manhattan travel distance")
+		);
+		let veh = chains
+			.iter()
+			.find(|c| c["label"] == "vehicles_used")
+			.unwrap();
+		assert_eq!(veh["range"], json!([2, 3]));
+	}
+
+	#[test]
+	fn weights_match_the_native_transcript() {
+		let _ = init_vrp();
+		let weights = dispatch(r#"{"cmd":"weights"}"#);
+		let facets = weights["facets"].as_array().unwrap();
+		// `same_36` is the dominant knob (3 true / 1 false) and heads the sorted
+		// list; `cross_16` is asymmetric (1 true / 3 false).
+		assert_eq!(facets[0]["label"], json!("same_36"));
+		assert_eq!(facets[0]["true"], json!(3));
+		assert_eq!(facets[0]["false"], json!(1));
+		let cross = facets.iter().find(|f| f["label"] == "cross_16").unwrap();
+		assert_eq!(cross["true"], json!(1));
+		assert_eq!(cross["false"], json!(3));
+	}
+
+	#[test]
+	fn asserting_same_36_cascades() {
+		let _ = init_vrp();
+		// `same_36` is candidate [2]; asserting it forces heavy_by_v1 and cross_16.
+		let result = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		assert_eq!(result["ok"], json!(true));
+		assert_eq!(
+			labels(&result["removed"]["cautious"]),
+			["same_36", "heavy_by_v1", "cross_16"]
+		);
+		// Four facets remain, and the distance band tightens to [42, 61].
+		assert_eq!(result["state"]["facets"].as_array().unwrap().len(), 4);
+		let chains = result["state"]["chains"].as_array().unwrap();
+		let dist = chains
+			.iter()
+			.find(|c| c["label"] == "total_distance")
+			.unwrap();
+		assert_eq!(dist["band"], json!([42, 61]));
+	}
+
+	#[test]
+	fn asserting_a_non_facet_is_rejected() {
+		let _ = init_vrp();
+		// Collapse the set, then any further assertion is refused with the CLI's
+		// error message.
+		let _ = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		let result = dispatch(r#"{"cmd":"assert","index":4,"value":true}"#);
+		assert!(
+			result["error"]
+				.as_str()
+				.unwrap()
+				.contains("is not a current facet"),
+			"{result}"
+		);
+	}
+
+	#[test]
+	fn chain_bound_then_solution() {
+		let _ = init_vrp();
+		let result =
+			dispatch(r#"{"cmd":"assertChain","label":"total_distance","le":true,"threshold":46}"#);
+		assert_eq!(result["ok"], json!(true));
+		let chains = result["state"]["chains"].as_array().unwrap();
+		let dist = chains
+			.iter()
+			.find(|c| c["label"] == "total_distance")
+			.unwrap();
+		assert_eq!(dist["band"], json!([42, 45]));
+		// Demanding a cheap plan determines the fleet size to two vans.
+		let veh = chains
+			.iter()
+			.find(|c| c["label"] == "vehicles_used")
+			.unwrap();
+		assert_eq!(veh["determined"], json!(true));
+
+		// A concrete plan honours the bound: the solver returns the decision
+		// arrays for the map.
+		let solution = dispatch(r#"{"cmd":"solution"}"#);
+		assert_eq!(solution["feasible"], json!(true));
+		let outputs = &solution["outputs"];
+		for key in ["succ", "veh", "arr", "load"] {
+			assert!(outputs[key].is_array(), "missing {key}: {solution}");
+		}
+		// Nine tour nodes (six customers + three depot copies).
+		assert_eq!(outputs["succ"].as_array().unwrap().len(), 9);
+		assert_eq!(outputs["veh"].as_array().unwrap().len(), 9);
+
+		// The FlatZinc solution stream (for solns2out rendering) carries every
+		// output variable/array and ends with the FlatZinc separator.
+		let fzn = solution["fzn"].as_str().unwrap();
+		for key in ["succ", "veh", "arr", "load"] {
+			assert!(
+				fzn.contains(&format!("{key} = [")),
+				"missing {key} in: {fzn}"
+			);
+		}
+		assert!(fzn.trim_end().ends_with("----------"), "{fzn}");
+	}
+
+	#[test]
+	fn withdraw_and_reset_restore_the_state() {
+		let _ = init_vrp();
+		let _ = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		let withdrawn = dispatch(r#"{"cmd":"withdraw"}"#);
+		assert_eq!(
+			withdrawn["state"]["facets"].as_array().unwrap().len(),
+			7,
+			"{withdrawn}"
+		);
+		let _ = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		let reset = dispatch(r#"{"cmd":"reset"}"#);
+		assert_eq!(reset["state"]["facets"].as_array().unwrap().len(), 7);
+	}
+
+	#[test]
+	fn command_before_init_errors() {
+		// A pristine thread has no session; the first command must say so. (This
+		// test relies on running before any init on its own thread.)
+		let result = dispatch(r#"{"cmd":"list"}"#);
+		assert!(result["error"].as_str().unwrap().contains("no session"));
+	}
+}

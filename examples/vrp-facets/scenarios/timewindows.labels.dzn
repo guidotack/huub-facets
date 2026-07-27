@@ -1,0 +1,16 @@
+instance_name = "timewindows";
+n_facets = 8;
+facet_label = [
+    "use_v3", "split_12", "same_25", "first_1",
+    "first_2", "early_6", "same_36", "before_45",
+];
+facet_desc = [
+    "the small van is used at all",
+    "customers 1 and 2 ride different vans",
+    "the parcel's two ends (2 and 5) share a van",
+    "customer 1 is a route's first stop",
+    "customer 2 is a route's first stop",
+    "customer 6 is served before time 30",
+    "customers 3 and 6 share a van",
+    "customer 4 is served no later than customer 5",
+];

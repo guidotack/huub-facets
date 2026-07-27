@@ -155,7 +155,11 @@ pub(crate) struct SolutionWrap<'a> {
 }
 
 /// Print a statistics block formulated for MiniZinc
-fn print_statistics_block<W: io::Write>(stream: &mut W, name: &str, stats: &[(&str, &dyn Debug)]) {
+pub(crate) fn print_statistics_block<W: io::Write + ?Sized>(
+	stream: &mut W,
+	name: &str,
+	stats: &[(&str, &dyn Debug)],
+) {
 	outputln!(stream, "%%%mzn-stat: blockType={:?}", name);
 	for stat in stats {
 		outputln!(stream, "%%%mzn-stat: {}={:?}", stat.0, stat.1);

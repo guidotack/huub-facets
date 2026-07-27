@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Huub · Facet exploration (VRP demo)</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <h1>Facet exploration <span class="sub">· vehicle routing</span></h1>
+      <p class="tagline">
+        A constraint model usually gives you one plan. <em>Facets</em> give you the map: which
+        characteristics of a solution can genuinely vary, which are forced, and what each choice costs.
+        This runs Huub compiled to WebAssembly, entirely in your browser.
+      </p>
+    </header>
+
+    <div class="scenario-bar">
+      <label class="scenario-pick">
+        Scenario
+        <select id="scenario-select" aria-label="Choose a scenario"></select>
+      </label>
+      <p id="tip" class="tip"></p>
+    </div>
+
+    <main class="layout">
+      <div class="map-col">
+        <div class="card">
+          <div id="map" class="map-container" aria-busy="true"></div>
+          <div id="map-caption" class="map-caption"></div>
+          <div id="legend" class="legend"></div>
+        </div>
+        <p class="hint">
+          Six customers, three vans, one synchronised pickup → delivery. The map always shows a
+          representative plan honouring your current assumptions — set characteristics on the right and
+          watch it adapt.
+        </p>
+      </div>
+
+      <div id="panel" class="panel"></div>
+    </main>
+
+    <footer class="site-footer">
+      Engine: <code>huub-wasm</code> (CaDiCaL + Huub, ~0.9&nbsp;MB gzipped) in a Web Worker. Model and map
+      geometry precompiled from <code>examples/vrp-facets</code>.
+    </footer>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

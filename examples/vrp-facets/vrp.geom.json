@@ -1,0 +1,35 @@
+{
+  "instance": "vrp-facets",
+  "customers": 6,
+  "vehicles": 3,
+  "horizon": 100,
+  "depot": { "x": 0, "y": 0 },
+  "bounds": { "minX": -4, "maxX": 5, "minY": -4, "maxY": 6 },
+  "capacities": [12, 11, 5],
+  "requests": [{ "pickup": 2, "deliver": 5 }],
+  "nodes": [
+    { "id": 1, "type": "customer", "x": 2, "y": 5, "demand": 3, "svc": 5, "tw": [0, 100] },
+    { "id": 2, "type": "customer", "x": 3, "y": 6, "demand": 2, "svc": 5, "tw": [5, 30] },
+    { "id": 3, "type": "customer", "x": -4, "y": 2, "demand": 4, "svc": 5, "tw": [0, 100] },
+    { "id": 4, "type": "customer", "x": 1, "y": 4, "demand": 3, "svc": 5, "tw": [0, 100] },
+    { "id": 5, "type": "customer", "x": 5, "y": 5, "demand": 2, "svc": 5, "tw": [20, 80] },
+    { "id": 6, "type": "customer", "x": -3, "y": -4, "demand": 8, "svc": 5, "tw": [0, 100] },
+    { "id": 7, "type": "depot", "x": 0, "y": 0, "vehicle": 1 },
+    { "id": 8, "type": "depot", "x": 0, "y": 0, "vehicle": 2 },
+    { "id": 9, "type": "depot", "x": 0, "y": 0, "vehicle": 3 }
+  ],
+  "facets": [
+    { "label": "use_v3", "description": "the small van is used at all" },
+    { "label": "same_14", "description": "customers 1 and 4 share a van" },
+    { "label": "same_36", "description": "customers 3 and 6 share a van" },
+    { "label": "same_25", "description": "the parcel's two ends share a van" },
+    { "label": "heavy_by_v1", "description": "the heavy customer 6 rides on van 1" },
+    { "label": "cross_16", "description": "customers 1 and 6 are kept on different vans" },
+    { "label": "early_5", "description": "customer 5 is served before midday" },
+    { "label": "first_2", "description": "the pickup (customer 2) is a route's first stop" }
+  ],
+  "chains": [
+    { "label": "total_distance", "description": "total Manhattan travel distance" },
+    { "label": "vehicles_used", "description": "number of vans that leave the depot" }
+  ]
+}

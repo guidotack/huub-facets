@@ -15,7 +15,10 @@ use clap::{
 	ArgAction, Args, ColorChoice, Parser, Subcommand, ValueEnum,
 	builder::{BoolishValueParser, StyledStr, styling::Styles},
 };
-use huub::lower::{Lowerer, ReduceType};
+use huub::{
+	facet::{Strategies, Strategy},
+	lower::{Lowerer, ReduceType},
+};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 /// Long description for the command-line interface.
@@ -223,6 +226,43 @@ pub(crate) enum CliReduceType {
 	Log,
 }
 
+/// Facet classification strategies exposed through the CLI, mapping onto
+/// [`Strategy`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliFacetStrategy {
+	/// Probe each one-sided candidate's unseen polarity on its own.
+	PerCandidate,
+	/// As “per-candidate”, but bias the solver's phases toward the unseen
+	/// polarities first, so one witness settles many candidates at once.
+	Phased,
+	/// Probe many candidates' unseen polarities in one assumption solve,
+	/// splitting on the unsatisfiable core to localize the forced ones.
+	Bundled,
+}
+
+impl From<CliFacetStrategy> for Strategy {
+	fn from(value: CliFacetStrategy) -> Self {
+		match value {
+			CliFacetStrategy::PerCandidate => Strategy::PerCandidate,
+			CliFacetStrategy::Phased => Strategy::PhasedPerCandidate,
+			CliFacetStrategy::Bundled => Strategy::Bundled,
+		}
+	}
+}
+
+impl FacetArgs {
+	/// The strategy each session operation should use: the default for every
+	/// operation the caller did not override.
+	pub(crate) fn strategies(&self) -> Strategies {
+		let default = Strategies::default();
+		Strategies {
+			init: self.strategy.map_or(default.init, Into::into),
+			step: self.step_strategy.map_or(default.step, Into::into),
+			weigh: self.weigh_strategy.map_or(default.weigh, Into::into),
+		}
+	}
+}
+
 /// Search strategy options exposed through the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CliSearchStrategy {
@@ -307,6 +347,40 @@ pub(crate) struct FacetArgs {
 		value_name = "duration"
 	)]
 	pub(crate) time_limit: Option<Duration>,
+	/// Ignore the model's programmed search annotation and let the solver
+	/// choose freely.
+	///
+	/// Facet probing asks a different question from the one the model's search
+	/// was written for — each probe is a satisfiability query under
+	/// assumptions, not an optimisation — so a hand-tuned `seq_search` is often
+	/// far slower here than letting the solver follow its own activity
+	/// heuristics.
+	#[arg(short = 'f', long)]
+	pub(crate) free_search: bool,
+	/// Print solver statistics for every facet operation: the probes it issued,
+	/// the time it took, and the search effort it cost.
+	///
+	/// A block is emitted after the initial classification and after each
+	/// interactive command that solves, so a scripted session yields per-step
+	/// timings rather than one total.
+	#[arg(long)]
+	pub(crate) statistics: bool,
+	/// Resolve the initial classification with this strategy instead of the
+	/// default (“bundled”).
+	///
+	/// Every strategy reaches the same classification; they differ only in how
+	/// many probes it takes. This is a measurement knob — use it with
+	/// `--statistics` to quantify what the accelerator saves.
+	#[arg(long, value_enum, value_name = "strategy")]
+	pub(crate) strategy: Option<CliFacetStrategy>,
+	/// Resolve each navigation step with this strategy instead of the default
+	/// (“per-candidate”). See `--strategy`.
+	#[arg(long, value_enum, value_name = "strategy")]
+	pub(crate) step_strategy: Option<CliFacetStrategy>,
+	/// Resolve each weighing recomputation with this strategy instead of the
+	/// default (“phased”). See `--strategy`.
+	#[arg(long, value_enum, value_name = "strategy")]
+	pub(crate) weigh_strategy: Option<CliFacetStrategy>,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, default_value_t = Lowerer::DEFAULT_INT_EAGER_LIMIT)]
 	pub(crate) int_eager_limit: usize,

@@ -8,15 +8,15 @@
 % two slots at least one pair collides, so `viol >= 1` always and the facet band
 % is `viol <= 1 .. viol <= 2` (brave range 1..3).
 %
-% `::facet` on an integer variable generates the threshold chain `viol <= i` for
-% every i in the variable's (finite) domain and posts it as `huub_facet_chain`,
-% so the variable must carry an explicit bounded domain.
+% `::facet` on an integer variable posts a `huub_facet_chain` over `viol`; the
+% facet tool probes the thresholds `viol <= i` on demand, so the variable must
+% carry an explicit bounded domain (it bounds the search).
 include "experimental/facet.mzn";
 
 function var int: soft_alldiff(array[int] of var int: x) =
     sum (i, j in index_set(x) where i < j) (bool2int(x[i] = x[j]));
 
 array[1..3] of var 1..2: x;
-var 0..3: viol ::facet = soft_alldiff(x);
+var 0..3: viol ::facet("viol", "colliding pairs (0 = all-different)") = soft_alldiff(x);
 
 solve satisfy;

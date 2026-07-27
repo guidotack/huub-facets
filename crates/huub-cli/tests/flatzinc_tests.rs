@@ -80,11 +80,7 @@ mod tests {
 			serde_json::from_str(&source).expect("parse facet corpus fixture");
 		let (_slv, meta): (Solver, _) = fzn.lower().to_solver().expect("lowering succeeds");
 
-		let labels: Vec<&str> = meta
-			.facets
-			.iter()
-			.map(|(label, _)| label.as_str())
-			.collect();
+		let labels: Vec<&str> = meta.facets.iter().map(|e| e.label.as_str()).collect();
 		assert_eq!(
 			labels,
 			[
@@ -114,6 +110,46 @@ mod tests {
 		String::from_utf8(out).expect("solver produced non-UTF-8 output")
 	}
 
+	/// `--statistics` reports what the initial classification cost, and a
+	/// preset assertion adds a second block for the navigation step it
+	/// performed. The facet listing itself must be unchanged by asking for
+	/// statistics.
+	#[test]
+	fn facet_statistics_report_the_cost_of_each_operation() {
+		let plain = facet_list_output(&[]);
+		let out = facet_list_output(&["--statistics"]);
+		assert!(
+			out.contains(r#"%%%mzn-stat: blockType="facetInit""#),
+			"missing the initial classification block:\n{out}"
+		);
+		// Seven candidates, all facets under the empty stack, and no chains.
+		assert!(out.contains("%%%mzn-stat: facetCandidates=7"), "{out}");
+		assert!(out.contains("%%%mzn-stat: facetCount=7"), "{out}");
+		assert!(out.contains("%%%mzn-stat: facetChains=0"), "{out}");
+		assert!(out.contains("%%%mzn-stat: facetProbes="), "{out}");
+		assert!(out.contains("%%%mzn-stat: facetTime="), "{out}");
+		assert!(out.contains("%%%mzn-stat-end"), "{out}");
+		// Statistics are additive: the facet listing is untouched.
+		for line in plain.lines() {
+			assert!(
+				out.contains(line),
+				"statistics changed the listing; missing “{line}”"
+			);
+		}
+
+		// A preset assertion is a navigation step, so it reports its own block.
+		let stepped = facet_list_output(&["--statistics", "--assert", "ssd2tb=true"]);
+		assert!(
+			stepped.contains(r#"%%%mzn-stat: blockType="facetStep""#),
+			"missing the navigation-step block:\n{stepped}"
+		);
+		assert!(
+			stepped.contains("%%%mzn-stat: facetStackDepth=1"),
+			"{stepped}"
+		);
+		assert!(stepped.contains("%%%mzn-stat: facetSteps=1"), "{stepped}");
+	}
+
 	/// Under the empty stack the worked example reports all seven candidates as
 	/// facets, in declaration order.
 	#[test]
@@ -123,6 +159,18 @@ mod tests {
 			out.contains(
 				"%%%mzn-facets: [gpu, battery, screen4k, ssd2tb, cellular, premium, budget_heavy]"
 			),
+			"{out}"
+		);
+	}
+
+	/// The human-readable listing shows each candidate's author-supplied
+	/// description next to its label.
+	#[test]
+	fn facet_list_shows_descriptions() {
+		let out = facet_list_output(&[]);
+		assert!(out.contains("[0] gpu — discrete GPU (+600)"), "{out}");
+		assert!(
+			out.contains("[6] budget_heavy — configuration costs at least 1800"),
 			"{out}"
 		);
 	}

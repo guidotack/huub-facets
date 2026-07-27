@@ -1,0 +1,22 @@
+% "Tight schedules" — a time-window-driven instance.
+% Capacities are generous (packing never binds); what binds is TIME. Customers 1
+% and 2 both have tight morning windows but sit far apart, so no single van can
+% serve both in time. One pickup->delivery request (2 -> 5) adds a sync coupling.
+N = 6;
+K = 3;
+
+cx       = [  4, -4,  0,  3, -3,  5 ];
+cy       = [  3,  3,  5, -4, -4,  0 ];
+
+demand   = [  2,  2,  2,  2,  2,  2 ];
+svc      = [  5,  5,  5,  5,  5,  5 ];
+
+tw_early = [  0,  0,  0, 10, 15, 20 ];
+tw_late  = [ 12, 12, 30, 55, 55, 60 ];
+
+cap      = [ 20, 20, 20 ];   % capacity is not the binding resource here
+horizon  = 60;
+
+R       = 1;
+pickup  = [ 2 ];
+deliver = [ 5 ];

@@ -1,0 +1,23 @@
+% "Coupled deliveries" — two pickup->delivery parcels whose synchronisation
+% interacts with capacity. Each parcel weighs 9 (5+4); the two big vans (12, 11)
+% can each take one parcel, but not both together (18 > either cap), so the two
+% parcels are forced onto different vans. Time windows are wide open: the story
+% is sync + capacity, not schedule.
+N = 6;
+K = 3;
+
+cx       = [  3, -3,  0,  4, -4,  5 ];
+cy       = [  4,  4, -5, -2, -2,  3 ];
+
+demand   = [  5,  5,  2,  4,  4,  2 ];
+svc      = [  5,  5,  5,  5,  5,  5 ];
+
+tw_early = [  0,  0,  0,  0,  0,  0 ];
+tw_late  = [100,100,100,100,100,100 ];
+
+cap      = [ 12, 11,  5 ];
+horizon  = 100;
+
+R       = 2;
+pickup  = [ 1, 2 ];   % parcel A: 1 -> 4,  parcel B: 2 -> 5
+deliver = [ 4, 5 ];

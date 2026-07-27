@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>VRP routes</title>
+    <!-- The MiniZinc IDE visualisation API (rewritten to the playground's
+         connector when this page is hosted). -->
+    <script src="/minizinc-ide.js"></script>
+    <style>
+      :root {
+        --muted: #6b7280;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        padding: 10px;
+        box-sizing: border-box;
+        color: #1b1f24;
+      }
+      #map-container {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        justify-content: center;
+      }
+      .vrp-map {
+        height: 100%;
+        max-width: 100%;
+        display: block;
+      }
+      #caption {
+        margin-top: 8px;
+        min-height: 1.4em;
+        font-size: 0.9rem;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 12px;
+        align-items: center;
+      }
+      #legend {
+        margin-top: 6px;
+        font-size: 0.82rem;
+        color: var(--muted);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 14px;
+      }
+      .swatch {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border-radius: 3px;
+        margin-right: 4px;
+        vertical-align: -1px;
+      }
+      .legend-depot {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        background: #343a40;
+        margin-right: 4px;
+        vertical-align: -1px;
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .depot {
+        fill: #343a40;
+      }
+      .depot-label {
+        fill: #fff;
+        font-size: 12px;
+        font-weight: 700;
+        text-anchor: middle;
+      }
+      .customer {
+        fill: #ced4da;
+        stroke: #fff;
+        stroke-width: 2;
+        transition: fill 0.2s ease;
+      }
+      .node-label {
+        fill: #1b1f24;
+        font-size: 12px;
+        font-weight: 600;
+        text-anchor: middle;
+        pointer-events: none;
+      }
+      .node-annot {
+        fill: var(--muted);
+        font-size: 10px;
+        text-anchor: middle;
+        pointer-events: none;
+      }
+      .route {
+        fill: none;
+        stroke-width: 3;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+        opacity: 0.85;
+      }
+      .request-link {
+        stroke: #adb5bd;
+        stroke-width: 1.5;
+        stroke-dasharray: 4 4;
+      }
+      .request-ring {
+        fill: none;
+        stroke: #f08c00;
+        stroke-width: 1.5;
+        stroke-dasharray: 3 3;
+      }
+      .request-badge {
+        fill: #e8590c;
+        font-size: 11px;
+        font-weight: 700;
+        text-anchor: middle;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map-container"><div id="map" style="height: 100%; width: 100%"></div></div>
+    <div id="caption"></div>
+    <div id="legend"></div>
+
+    <script>
+      const SVG = "http://www.w3.org/2000/svg";
+      const SIZE = 560;
+      const MARGIN = 48;
+      const VEHICLE_COLORS = [
+        "#d6336c", "#1c7ed6", "#2f9e44", "#f08c00", "#7048e8", "#0ca678",
+      ];
+      const vehicleColor = (v) => VEHICLE_COLORS[(v - 1) % VEHICLE_COLORS.length];
+
+      function el(tag, attrs = {}, children = []) {
+        const node = document.createElementNS(SVG, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        for (const c of children) node.appendChild(c);
+        return node;
+      }
+
+      // Build the geometry the map needs from the user data passed by the model.
+      function buildGeom(u) {
+        const N = u.customers,
+          K = u.vehicles;
+        const nodes = [];
+        for (let i = 1; i <= N; i++)
+          nodes.push({
+            id: i,
+            type: "customer",
+            x: u.cx[i - 1],
+            y: u.cy[i - 1],
+            demand: u.demand[i - 1],
+            tw: [u.tw_early[i - 1], u.tw_late[i - 1]],
+          });
+        for (let k = 1; k <= K; k++)
+          nodes.push({ id: N + k, type: "depot", x: u.depot_x, y: u.depot_y, vehicle: k });
+        const xs = nodes.map((n) => n.x),
+          ys = nodes.map((n) => n.y);
+        const requests = (u.pickup || []).map((p, i) => ({
+          pickup: p,
+          deliver: u.deliver[i],
+        }));
+        return {
+          nodes,
+          customers: N,
+          vehicles: K,
+          capacities: u.capacities,
+          requests,
+          bounds: {
+            minX: Math.min(...xs),
+            maxX: Math.max(...xs),
+            minY: Math.min(...ys),
+            maxY: Math.max(...ys),
+          },
+        };
+      }
+
+      function projector(geom) {
+        const b = geom.bounds;
+        const pad = 0.6;
+        const minX = b.minX - pad,
+          maxX = b.maxX + pad,
+          minY = b.minY - pad,
+          maxY = b.maxY + pad;
+        const span = SIZE - 2 * MARGIN;
+        const sx = (x) => MARGIN + ((x - minX) / (maxX - minX || 1)) * span;
+        const sy = (y) => MARGIN + ((maxY - y) / (maxY - minY || 1)) * span;
+        return { sx, sy };
+      }
+
+      function renderMap(container, geom) {
+        const { sx, sy } = projector(geom);
+        container.replaceChildren();
+        const svg = el("svg", {
+          viewBox: `0 0 ${SIZE} ${SIZE}`,
+          class: "vrp-map",
+          role: "img",
+          "aria-label": "Vehicle routing map",
+        });
+        const routesLayer = el("g", { class: "routes" });
+        const requestLayer = el("g", { class: "request" });
+        const nodesLayer = el("g", { class: "nodes" });
+        svg.append(routesLayer, requestLayer, nodesLayer);
+
+        const byId = new Map(geom.nodes.map((n) => [n.id, n]));
+        for (const req of geom.requests || []) {
+          const p = byId.get(req.pickup),
+            d = byId.get(req.deliver);
+          if (p && d)
+            requestLayer.appendChild(
+              el("line", { x1: sx(p.x), y1: sy(p.y), x2: sx(d.x), y2: sy(d.y), class: "request-link" }),
+            );
+        }
+        const pickupIds = new Set((geom.requests || []).map((r) => r.pickup));
+        const deliverIds = new Set((geom.requests || []).map((r) => r.deliver));
+        const depotMin = Math.min(
+          ...geom.nodes.filter((m) => m.type === "depot").map((m) => m.vehicle),
+        );
+
+        for (const n of geom.nodes) {
+          const cx = sx(n.x),
+            cy = sy(n.y);
+          if (n.type === "depot") {
+            if (n.vehicle === depotMin) {
+              nodesLayer.appendChild(
+                el("rect", { x: cx - 11, y: cy - 11, width: 22, height: 22, class: "depot" }),
+              );
+              nodesLayer.appendChild(
+                el("text", { x: cx, y: cy + 4, class: "depot-label" }, [document.createTextNode("D")]),
+              );
+            }
+            continue;
+          }
+          const g = el("g", { "data-id": String(n.id) });
+          g.appendChild(el("circle", { cx, cy, r: 14, class: "customer", "data-id": String(n.id) }));
+          g.appendChild(el("text", { x: cx, y: cy + 4, class: "node-label" }, [document.createTextNode(String(n.id))]));
+          if (pickupIds.has(n.id) || deliverIds.has(n.id)) {
+            g.appendChild(el("circle", { cx, cy, r: 19, class: "request-ring" }));
+            const tag = pickupIds.has(n.id) ? "P" : "D";
+            g.appendChild(el("text", { x: cx + 20, y: cy - 14, class: "request-badge" }, [document.createTextNode(tag)]));
+          }
+          g.appendChild(el("text", { x: cx, y: cy + 30, class: "node-annot", "data-annot": String(n.id) }, []));
+          const parts = [`customer ${n.id}`];
+          if (n.demand != null) parts.push(`demand ${n.demand}`);
+          if (n.tw) parts.push(`window [${n.tw[0]}, ${n.tw[1]}]`);
+          g.appendChild(el("title", {}, [document.createTextNode(parts.join(" · "))]));
+          nodesLayer.appendChild(g);
+        }
+        container.appendChild(svg);
+        return { svg, sx, sy, routesLayer, nodesLayer, byId, geom };
+      }
+
+      function renderSolution(handle, outputs) {
+        const { sx, sy, routesLayer, nodesLayer, byId, geom } = handle;
+        const N = geom.customers;
+        const succ = outputs.succ,
+          veh = outputs.veh,
+          arr = outputs.arr || [],
+          load = outputs.load || [];
+        routesLayer.replaceChildren();
+        for (const depot of geom.nodes.filter((n) => n.type === "depot")) {
+          const k = depot.vehicle;
+          const path = [depot.id];
+          let cur = succ[depot.id - 1],
+            guard = 0;
+          while (cur <= N && guard++ < N + 1) {
+            path.push(cur);
+            cur = succ[cur - 1];
+          }
+          path.push(depot.id);
+          if (path.length <= 2) continue;
+          const points = path.map((id) => {
+            const n = byId.get(id);
+            return `${sx(n.x)},${sy(n.y)}`;
+          });
+          routesLayer.appendChild(
+            el("polyline", { points: points.join(" "), class: "route", stroke: vehicleColor(k), "data-vehicle": String(k) }),
+          );
+        }
+        for (const n of geom.nodes) {
+          if (n.type !== "customer") continue;
+          const circle = nodesLayer.querySelector(`circle.customer[data-id="${n.id}"]`);
+          if (circle) circle.style.fill = vehicleColor(veh[n.id - 1]);
+          const annot = nodesLayer.querySelector(`text.node-annot[data-annot="${n.id}"]`);
+          if (annot) {
+            const a = arr[n.id - 1],
+              l = load[n.id - 1];
+            annot.textContent = a != null ? `t=${a}${l != null ? ` · q=${l}` : ""}` : "";
+          }
+        }
+      }
+
+      function clearSolution(handle) {
+        handle.routesLayer.replaceChildren();
+        for (const n of handle.geom.nodes) {
+          if (n.type !== "customer") continue;
+          const circle = handle.nodesLayer.querySelector(`circle.customer[data-id="${n.id}"]`);
+          if (circle) circle.style.fill = "";
+          const annot = handle.nodesLayer.querySelector(`text.node-annot[data-annot="${n.id}"]`);
+          if (annot) annot.textContent = "";
+        }
+      }
+
+      function buildRoutes(geom, succ) {
+        const N = geom.customers;
+        const routes = [];
+        for (const depot of geom.nodes.filter((n) => n.type === "depot")) {
+          const customers = [];
+          let cur = succ[depot.id - 1],
+            guard = 0;
+          while (cur <= N && guard++ < N + 1) {
+            customers.push(cur);
+            cur = succ[cur - 1];
+          }
+          routes.push({ vehicle: depot.vehicle, customers });
+        }
+        routes.sort((a, b) => a.vehicle - b.vehicle);
+        return routes;
+      }
+
+      function renderLegend(geom) {
+        const items = [];
+        for (let k = 1; k <= geom.vehicles; k++)
+          items.push(
+            `<span><span class="swatch" style="background:${vehicleColor(k)}"></span>van ${k} (cap ${geom.capacities[k - 1]})</span>`,
+          );
+        items.push(`<span><span class="legend-depot"></span>depot</span>`);
+        if ((geom.requests || []).length) {
+          const r = geom.requests[0];
+          items.push(`<span>pickup ${r.pickup} → delivery ${r.deliver} (same van, in order)</span>`);
+        }
+        document.getElementById("legend").innerHTML = items.join("");
+      }
+
+      function caption(geom, data) {
+        const routes = buildRoutes(geom, data.succ);
+        const parts = routes.map((r) => {
+          const sw = `<span class="swatch" style="background:${vehicleColor(r.vehicle)}"></span>`;
+          const body = r.customers.length ? r.customers.join(" → ") : "idle";
+          return `<span>${sw}van ${r.vehicle}: ${body}</span>`;
+        });
+        let tail = "";
+        if (data.total_distance != null) tail += ` · distance <strong>${data.total_distance}</strong>`;
+        if (data.vehicles_used != null) tail += ` · vans <strong>${data.vehicles_used}</strong>`;
+        document.getElementById("caption").innerHTML = parts.join("") + tail;
+      }
+
+      // ---- wire up to the visualisation API ----
+      let handle = null,
+        geom = null,
+        pending = -1;
+
+      async function show(idx) {
+        if (!geom) {
+          pending = idx;
+          return;
+        }
+        const n = await MiniZincIDE.getNumSolutions();
+        if (n === 0) {
+          clearSolution(handle);
+          document.getElementById("caption").innerHTML =
+            '<span class="muted">no solution under the current assumptions</span>';
+          return;
+        }
+        const sol = await MiniZincIDE.getSolution(idx);
+        renderSolution(handle, sol.data);
+        caption(geom, sol.data);
+      }
+
+      MiniZincIDE.getUserData().then((u) => {
+        geom = buildGeom(u);
+        handle = renderMap(document.getElementById("map"), geom);
+        renderLegend(geom);
+        show(pending);
+      });
+      MiniZincIDE.on("solution", () => show(-1));
+      MiniZincIDE.on("goToSolution", (idx) => show(idx));
+      MiniZincIDE.on("status", (s) => {
+        if (s && s.status && s.status !== "SATISFIED" && handle) {
+          clearSolution(handle);
+          document.getElementById("caption").innerHTML =
+            '<span class="muted">no solution under the current assumptions</span>';
+        }
+      });
+    </script>
+  </body>
+</html>

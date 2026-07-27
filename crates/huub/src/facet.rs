@@ -86,37 +86,43 @@
 //!
 //! A *chain* lifts facet reasoning from a single Boolean to an integer
 //! quantity. Given a quantity `q` (for instance the violation measure of a soft
-//! constraint) and its threshold encoding — Boolean rungs `b_k` with
-//! `b_k <-> (q <= base + k)` — every rung is an ordinary facet candidate, and
-//! the rungs are monotone *pointwise*: `b_k` implies `b_{k+1}` in every
-//! solution. [`Chain`] bundles such a ladder and [`resolve_chain`] classifies
-//! it.
+//! constraint, or an objective in a near-optimal band), its thresholds `q <= t`
+//! form a monotone family — `q <= t` implies `q <= t + 1` — and `q <= t` is a
+//! facet exactly when `vmin <= t <= vmax - 1`, where `[vmin, vmax]` is the
+//! reachable range of `q`. [`Chain`] names the quantity and [`resolve_chain`]
+//! recovers that band.
 //!
-//! Pointwise monotonicity collapses the ladder's facet structure to the
-//! reachable range `[vmin, vmax]` of `q`: the rung `q <= t` is a facet exactly
-//! when `vmin <= t <= vmax - 1`. So instead of one probe per rung, two binary
-//! searches over the rungs — for the smallest reachable `q` and the largest —
-//! pin the whole classification in `O(log #rungs)` probes. The searches read
-//! only the rungs' Boolean values from each witness, so the engine stays
-//! Boolean; the `base` offset is used only to report the band in value terms.
-//! The classification is identical to probing every rung independently, so a
-//! chain is an accelerator like bundled probing — but it *trusts* the
-//! ascending-chain precondition to skip rungs it never probes, so a broken
-//! (non-monotone) chain can mis-classify. The front-end guarantees the
-//! precondition by construction, and in debug builds every harvested witness is
-//! checked for an inversion.
+//! Because the band is fixed by `vmin` and `vmax`, two binary searches — for
+//! the smallest reachable `q` and the largest — pin the whole classification in
+//! `O(log(ub - lb))` probes, reading `q`'s value from each witness to leap
+//! toward the answer. Nothing is materialised: each probe mints the
+//! order-encoding literal for its threshold `q <= t` on demand — the same bound
+//! literals the solver creates to bound its own objective in branch-and-bound —
+//! so a chain over a million-value domain costs a few dozen probes and no extra
+//! model. This is why a chain is an accelerator like bundled probing: the
+//! classification is identical to probing every threshold independently, but
+//! reached in logarithmically many solves.
+
+mod session;
+
+pub use session::{OpStats, RemovalBreakdown, Session, SessionStats, StackEntry, Strategies};
 
 use crate::{
 	IntVal,
-	solver::{BoolView, Solver, Status, Valuation, View},
+	actions::IntDecisionActions,
+	solver::{BoolView, IntLitMeaning, Solver, Status, Valuation, View},
 };
 
 /// A facet candidate: a fully reified Boolean view together with a
 /// human-readable label used when reporting the candidate to a user.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Candidate {
-	/// A human-readable label for the candidate (e.g. a FlatZinc identifier).
+	/// A human-readable label for the candidate: the author-supplied name, or a
+	/// FlatZinc identifier as a fallback.
 	pub label: String,
+	/// A human-readable description of the candidate, or the empty string if
+	/// none was supplied. Front-ends may show it alongside the label.
+	pub description: String,
 	/// The fully reified Boolean view that the candidate tracks.
 	pub view: View<bool>,
 }
@@ -153,6 +159,15 @@ pub struct FacetReport {
 	/// The indices of the candidates classified [`Class::Facet`], for
 	/// convenience; a subsequence of the indices in [`classes`](Self::classes).
 	pub facets: Vec<usize>,
+	/// The number of oracle probes (calls to
+	/// [`Solver::solve_assuming`](crate::solver::Solver::solve_assuming)) this
+	/// classification performed, including the initial feasibility probe.
+	///
+	/// A solver-independent cost measure: unlike wall-clock time it is
+	/// deterministic, so it is the right statistic for comparing resolution
+	/// strategies. It says nothing about how *hard* each probe was — see the
+	/// module documentation on why a probe-count model is not a runtime model.
+	pub probes: usize,
 }
 
 /// How a single candidate should be handled during a classification pass.
@@ -180,8 +195,14 @@ enum Probe {
 }
 
 /// How the one-sided candidates are resolved into facet-or-forced verdicts.
-#[derive(Clone, Copy)]
-enum Strategy {
+///
+/// Every strategy reaches the *same* classification whenever each probe runs to
+/// completion — they differ only in how many probes that takes, which is what
+/// makes them an accelerator choice rather than a semantic one. The defaults
+/// ([`Session`]) are tuned per operation; this enum is public so an evaluation
+/// can A/B them ([`compute_facets_with`], [`Strategies`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Strategy {
 	/// Probe each one-sided candidate's unseen polarity on its own: one probe
 	/// per candidate that a witness has not already settled.
 	PerCandidate,
@@ -293,10 +314,12 @@ impl Tracking {
 /// let candidates = vec![
 /// 	Candidate {
 /// 		label: "gpu".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, gpu),
 /// 	},
 /// 	Candidate {
 /// 		label: "battery".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, battery),
 /// 	},
 /// ];
@@ -311,8 +334,7 @@ pub fn compute_facets(
 	candidates: &[Candidate],
 	base: &[View<bool>],
 ) -> FacetReport {
-	let modes = vec![Mode::Probe; candidates.len()];
-	Classifier::new(slv, candidates, base, &modes).run(Strategy::PerCandidate)
+	compute_facets_with(slv, candidates, base, Strategy::PerCandidate)
 }
 
 /// Classify `candidates` under the base assumptions `base` like
@@ -344,26 +366,76 @@ pub fn compute_facets(
 /// let candidates = vec![
 /// 	Candidate {
 /// 		label: "gpu".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, gpu),
 /// 	},
 /// 	Candidate {
 /// 		label: "battery".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, battery),
 /// 	},
 /// ];
 ///
-/// // Bundled probing reaches the same classification as the per-candidate path.
+/// // Bundled probing reaches the same classification as the per-candidate path,
+/// // and settles both candidates in fewer probes.
 /// let bundled = compute_facets_bundled(&mut solver, &candidates, &[]);
 /// let per_candidate = compute_facets(&mut solver, &candidates, &[]);
-/// assert_eq!(bundled, per_candidate);
+/// assert_eq!(bundled.classes, per_candidate.classes);
+/// assert_eq!(bundled.facets, per_candidate.facets);
+/// assert!(bundled.probes < per_candidate.probes);
 /// ```
 pub fn compute_facets_bundled(
 	slv: &mut Solver,
 	candidates: &[Candidate],
 	base: &[View<bool>],
 ) -> FacetReport {
+	compute_facets_with(slv, candidates, base, Strategy::Bundled)
+}
+
+/// Classify `candidates` under `base` with an explicitly chosen [`Strategy`],
+/// the shared body of [`compute_facets`] ([`Strategy::PerCandidate`]) and
+/// [`compute_facets_bundled`] ([`Strategy::Bundled`]).
+///
+/// Prefer those two: they name the strategy that suits their use. This entry
+/// point exists so an evaluation can hold everything else fixed and vary only
+/// the accelerator, measuring what it saves.
+///
+/// ```
+/// # extern crate huub;
+/// # use huub::{
+/// # 	facet::{compute_facets_with, Candidate, Strategy},
+/// # 	model::Model,
+/// # 	solver::Solver,
+/// # };
+/// # let mut model = Model::default();
+/// # let gpu = model.new_bool_decision();
+/// # let battery = model.new_bool_decision();
+/// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+/// # let candidates = vec![
+/// # 	Candidate {
+/// # 		label: "gpu".to_owned(),
+/// # 		description: String::new(),
+/// # 		view: map.get(&mut solver, gpu),
+/// # 	},
+/// # 	Candidate {
+/// # 		label: "battery".to_owned(),
+/// # 		description: String::new(),
+/// # 		view: map.get(&mut solver, battery),
+/// # 	},
+/// # ];
+/// // The strategy changes the probe count, never the classification.
+/// let bundled = compute_facets_with(&mut solver, &candidates, &[], Strategy::Bundled);
+/// let phased = compute_facets_with(&mut solver, &candidates, &[], Strategy::PhasedPerCandidate);
+/// assert_eq!(bundled.classes, phased.classes);
+/// ```
+pub fn compute_facets_with(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	strategy: Strategy,
+) -> FacetReport {
 	let modes = vec![Mode::Probe; candidates.len()];
-	Classifier::new(slv, candidates, base, &modes).run(Strategy::Bundled)
+	Classifier::new(slv, candidates, base, &modes).run(strategy)
 }
 
 /// Recompute the facets after asserting a facet, reusing a cached `parent`
@@ -387,6 +459,23 @@ pub fn recompute_facets(
 	parent: &FacetReport,
 ) -> FacetReport {
 	recompute_with(slv, candidates, base, parent, Strategy::PerCandidate)
+}
+
+/// [`recompute_facets`] with an explicitly chosen [`Strategy`] for resolving
+/// the re-probed facets.
+///
+/// Prefer [`recompute_facets`], which uses the strategy that suits an
+/// interactive navigation step; this entry point exists so an evaluation can
+/// vary only the accelerator. The report does not depend on the strategy — only
+/// the probe count does.
+pub fn recompute_facets_with(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	parent: &FacetReport,
+	strategy: Strategy,
+) -> FacetReport {
+	recompute_with(slv, candidates, base, parent, strategy)
 }
 
 /// The shared body of [`recompute_facets`] and the weigh path: carry over every
@@ -459,10 +548,12 @@ fn recompute_with(
 /// let candidates = vec![
 /// 	Candidate {
 /// 		label: "gpu".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, gpu),
 /// 	},
 /// 	Candidate {
 /// 		label: "battery".to_owned(),
+/// 		description: String::new(),
 /// 		view: map.get(&mut solver, battery),
 /// 	},
 /// ];
@@ -521,6 +612,7 @@ pub fn weigh_facets(
 /// # let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
 /// let candidates = vec![Candidate {
 /// 	label: "gpu".to_owned(),
+/// 	description: String::new(),
 /// 	view: map.get(&mut solver, gpu),
 /// }];
 ///
@@ -543,6 +635,53 @@ pub fn weigh_facet(
 	index: usize,
 	value: bool,
 ) -> Weight {
+	weigh_facet_probed(slv, candidates, base, report, index, value).0
+}
+
+/// As [`weigh_facet`], but also returning the number of oracle probes the
+/// weighing took.
+///
+/// Weighing is the most expensive facet operation — one full recompute per
+/// facet per polarity — so front-ends that report statistics need its cost,
+/// which the [`Weight`] alone does not carry.
+pub fn weigh_facet_probed(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	report: &FacetReport,
+	index: usize,
+	value: bool,
+) -> (Weight, usize) {
+	// Resolve with phase biasing: a low-weight facet leaves a large child set,
+	// where steering witnesses toward the unseen polarities settles many
+	// candidates per probe (see `recompute_with` and the module documentation).
+	weigh_facet_probed_with(
+		slv,
+		candidates,
+		base,
+		report,
+		index,
+		value,
+		Strategy::PhasedPerCandidate,
+	)
+}
+
+/// As [`weigh_facet_probed`], but with an explicitly chosen [`Strategy`] for
+/// the post-assertion recomputation.
+///
+/// Prefer [`weigh_facet_probed`], which uses the strategy weighing is tuned
+/// for; this entry point exists so an evaluation can measure what the phase
+/// biasing saves. The [`Weight`] does not depend on the strategy — only the
+/// probe count does.
+pub fn weigh_facet_probed_with(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	report: &FacetReport,
+	index: usize,
+	value: bool,
+	strategy: Strategy,
+) -> (Weight, usize) {
 	debug_assert!(
 		report.facets.contains(&index),
 		"weigh_facet requires a current facet"
@@ -555,17 +694,8 @@ pub fn weigh_facet(
 	let mut extended = Vec::with_capacity(base.len() + 1);
 	extended.extend_from_slice(base);
 	extended.push(literal);
-	// Resolve with phase biasing: a low-weight facet leaves a large child set,
-	// where steering witnesses toward the unseen polarities settles many
-	// candidates per probe (see `recompute_with` and the module documentation).
-	let child = recompute_with(
-		slv,
-		candidates,
-		&extended,
-		report,
-		Strategy::PhasedPerCandidate,
-	);
-	weight_of(report, &child)
+	let child = recompute_with(slv, candidates, &extended, report, strategy);
+	(weight_of(report, &child), child.probes)
 }
 
 /// The weight implied by recomputing the facets after asserting one of them.
@@ -593,33 +723,39 @@ fn weight_of(parent: &FacetReport, child: &FacetReport) -> Weight {
 	Weight::Exact(removed)
 }
 
-/// An ascending chain of facet candidates: the threshold encoding of an integer
-/// quantity, where rung `k` tracks the proposition `q <= base + k` and, in
-/// every solution, rung `k` implies rung `k + 1`.
+/// The threshold encoding of an integer quantity `q`, explored by probing the
+/// bounds `q <= t` directly.
 ///
 /// A chain turns one integer quantity — e.g. the violation measure of a soft
-/// constraint, where `0` means satisfied — into a ladder of Boolean facet
-/// candidates. Because the rungs are monotone *pointwise* (not merely bravely),
-/// the whole ladder's facet structure is fixed by the reachable range
-/// `[vmin, vmax]` of the quantity, and [`resolve_chain`] recovers it with two
-/// binary searches over the rungs rather than one probe per rung. See the
-/// module documentation.
+/// constraint, where `0` means satisfied, or an objective in a near-optimal
+/// band — into the ladder of thresholds `q <= t`. Each threshold is a facet
+/// exactly when `vmin <= t <= vmax - 1`, where `[vmin, vmax]` is the reachable
+/// range of `q`; because the thresholds are monotone (`q <= t` implies `q <= t
+/// + 1`), [`resolve_chain`] recovers the whole band with two binary searches
+/// for `vmin` and `vmax` rather than one probe per value.
 ///
-/// The caller guarantees the ascending-chain property. It holds by construction
-/// for the `huub_facet_chain` front-end, which generates the rungs from
-/// `q <= base + k`; a broken (non-monotone) `rungs` array is a precondition
-/// violation that can mis-classify, and is caught by a debug assertion on every
-/// harvested witness.
+/// Nothing is materialised: the searches mint the order-encoding literal for a
+/// threshold `q <= t` on demand — exactly the mechanism the solver uses to
+/// bound its own objective in branch-and-bound — and read `q`'s value from each
+/// witness. The declared domain `[lb, ub]` bounds the search; it need only
+/// contain the reachable range.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Chain {
-	/// A human-readable label for the quantity the chain encodes (e.g. a
-	/// FlatZinc identifier).
+	/// A human-readable label for the quantity the chain encodes: the
+	/// author-supplied name, or a FlatZinc identifier as a fallback.
 	pub label: String,
-	/// The threshold of rung `0`: rung `k` tracks `q <= base + k`. Used only to
-	/// report the range and band in the quantity's own value terms.
-	pub base: IntVal,
-	/// The chain rungs in ascending order; `rungs[k]` tracks `q <= base + k`.
-	pub rungs: Vec<View<bool>>,
+	/// A human-readable description of the chain, or the empty string if none
+	/// was supplied. Front-ends may show it alongside the label.
+	pub description: String,
+	/// The integer quantity the chain encodes. Bounds `q <= t` are minted from
+	/// it on demand during resolution.
+	pub q: View<IntVal>,
+	/// The lower bound of `q`'s declared domain: the bottom of the search
+	/// interval.
+	pub lb: IntVal,
+	/// The upper bound of `q`'s declared domain: the top of the search
+	/// interval.
+	pub ub: IntVal,
 }
 
 /// The resolution of a [`Chain`] under a set of base assumptions.
@@ -642,70 +778,107 @@ pub struct ChainReport {
 	/// determined), the model is infeasible, or a probe was interrupted.
 	pub band: Option<(IntVal, IntVal)>,
 	/// `true` if a probe was interrupted, so the range and band could not be
-	/// pinned and are reported `None` rather than guessed.
+	/// pinned and are reported `None` rather than guessed. The brackets in
+	/// [`vmin_bounds`](Self::vmin_bounds) and
+	/// [`vmax_bounds`](Self::vmax_bounds) remain sound and are the partial
+	/// answer.
 	pub interrupted: bool,
+	/// A sound inclusive bracket on `vmin`: the smallest reachable value of the
+	/// quantity is known to lie in this interval.
+	///
+	/// When resolution completes this is the degenerate `(vmin, vmin)`. When a
+	/// probe is interrupted it is whatever the binary search had narrowed to —
+	/// the searches maintain the bracket as an invariant, so a partial answer
+	/// ("`vmin` is between 2 and 7") is always available. `None` only when
+	/// nothing at all is known: the model is infeasible, the feasibility probe
+	/// itself was interrupted, or the chain has no rungs.
+	pub vmin_bounds: Option<(IntVal, IntVal)>,
+	/// A sound inclusive bracket on `vmax`, the largest reachable value; see
+	/// [`vmin_bounds`](Self::vmin_bounds).
+	pub vmax_bounds: Option<(IntVal, IntVal)>,
+	/// The number of oracle probes this resolution performed, including the
+	/// initial feasibility probe. `O(log #rungs)` when it completes.
+	pub probes: usize,
 }
 
-/// The index of the first `true` value in `values`, or `values.len()` if every
-/// value is `false`. For a witness over a chain's rungs this is the *step*: the
-/// rungs are `false` below it and `true` from it on.
-fn first_true(values: &[bool]) -> usize {
-	values.iter().position(|&v| v).unwrap_or(values.len())
+impl ChainReport {
+	/// The thresholds whose rungs are *certainly* facets given what has been
+	/// established so far, even if resolution was interrupted.
+	///
+	/// A rung `q <= t` is a facet exactly when `vmin <= t <= vmax - 1`. Taking
+	/// the pessimistic end of each bracket — `t >= vmin_hi` guarantees
+	/// `t >= vmin`, and `t <= vmax_lo - 1` guarantees `t <= vmax - 1` — gives
+	/// the sub-band that holds for every `vmin`/`vmax` still consistent with
+	/// the brackets. `None` if that interval is empty or nothing is known.
+	///
+	/// On a completed resolution this equals [`band`](Self::band).
+	pub fn certain_band(&self) -> Option<(IntVal, IntVal)> {
+		let (_, vmin_hi) = self.vmin_bounds?;
+		let (vmax_lo, _) = self.vmax_bounds?;
+		(vmin_hi < vmax_lo).then_some((vmin_hi, vmax_lo - 1))
+	}
+
+	/// The thresholds whose rungs *could* still be facets: the widest band
+	/// consistent with the brackets. `None` if nothing is known.
+	///
+	/// On a completed resolution this equals [`band`](Self::band). Together
+	/// with [`certain_band`](Self::certain_band) it brackets the answer an
+	/// interrupted resolution was converging on.
+	pub fn possible_band(&self) -> Option<(IntVal, IntVal)> {
+		let (vmin_lo, _) = self.vmin_bounds?;
+		let (_, vmax_hi) = self.vmax_bounds?;
+		(vmin_lo < vmax_hi).then_some((vmin_lo, vmax_hi - 1))
+	}
 }
 
-/// Check (in debug builds only) that a harvested witness respects the
-/// ascending-chain precondition: once a rung is `true`, every higher rung is
-/// `true`. A `true`-then-`false` inversion proves the `rungs` array is not a
-/// genuine chain, which would let the binary searches mis-classify.
-fn debug_assert_chain(values: &[bool]) {
-	debug_assert!(
-		values.windows(2).all(|w| !w[0] || w[1]),
-		"facet chain rungs must be monotone (rung k implies rung k+1); a witness \
-		 violated the ascending-chain precondition"
-	);
+/// The outcome of one chain-resolution probe.
+enum ChainProbe {
+	/// Satisfiable; carries the value `q` took in the witness.
+	Sat(IntVal),
+	/// Proven unsatisfiable under the probed assumptions.
+	Unsat,
+	/// Interrupted before a result was reached.
+	Unknown,
 }
 
 /// One oracle probe for chain resolution: solve `base` plus an optional `test`
-/// literal, returning the rung values witnessed when satisfiable. The witness
-/// is only valid inside the callback, so the rung values are collected there.
+/// bound on `q`, harvesting `q`'s value from the witness. The witness is only
+/// valid inside the callback, so the value is read there.
 fn chain_probe(
 	slv: &mut Solver,
 	base: &[View<bool>],
-	rungs: &[View<bool>],
+	q: View<IntVal>,
 	test: Option<View<bool>>,
-) -> Probe {
+) -> ChainProbe {
 	let mut witness = None;
 	let status = slv.solve_assuming(
 		base.iter().copied().chain(test),
-		|sol| witness = Some(rungs.iter().map(|r| r.val(sol)).collect()),
+		|sol| witness = Some(q.val(sol)),
 		|_| {},
 	);
 	match status {
 		Status::Satisfied => {
-			Probe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
+			ChainProbe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
 		}
-		// The failed-assumption core is not needed for the binary searches.
-		Status::Unsatisfiable => Probe::Unsat(Vec::new()),
-		Status::Unknown | Status::Complete => Probe::Unknown,
+		Status::Unsatisfiable => ChainProbe::Unsat,
+		Status::Unknown | Status::Complete => ChainProbe::Unknown,
 	}
 }
 
 /// Resolve a [`Chain`] under the base assumptions `base`: find the reachable
 /// range `[vmin, vmax]` of the encoded quantity and the band of threshold
-/// values whose rungs are facets.
+/// values `t` for which `q <= t` is a facet.
 ///
-/// Where [`compute_facets`] would probe every rung, this performs two binary
-/// searches — for the smallest reachable value (the smallest rung whose `true`
-/// polarity is reachable) and the largest (the largest rung whose `false`
-/// polarity is reachable) — each seeded by the feasibility witness, so the
-/// whole ladder is classified in `O(log #rungs)` probes. The result is
-/// identical to classifying every rung with [`compute_facets`], provided the
-/// `rungs` form a genuine ascending chain (the [`Chain`] precondition); see the
-/// module documentation.
+/// Two binary searches — for the smallest reachable value `vmin` and the
+/// largest `vmax` — each seeded by the feasibility witness, pin the whole band
+/// in `O(log(ub - lb))` probes. Each probe mints the order-encoding literal for
+/// its threshold `q <= t` on demand (nothing is pre-materialised) and reads
+/// `q`'s value from the witness to leap toward the answer.
 ///
 /// `base` is the currently asserted literals, if any. An interrupted probe
 /// surfaces as [`ChainReport::interrupted`] with no range or band, rather than
-/// a guess.
+/// a guess; the [`vmin_bounds`](ChainReport::vmin_bounds)/
+/// [`vmax_bounds`](ChainReport::vmax_bounds) brackets remain sound.
 ///
 /// ```
 /// # extern crate huub;
@@ -715,14 +888,15 @@ fn chain_probe(
 /// # 	solver::Solver,
 /// # };
 /// # let mut model = Model::default();
-/// // A free integer `q` in 0..3, with the threshold rungs `q <= k`.
+/// // A free integer `q` in 0..3; the chain probes the thresholds `q <= t`.
 /// let q = model.new_int_decision(0..=3);
-/// let rungs: Vec<_> = (0..=3).map(|k| model.linear(q).le(k).reify()).collect();
 /// let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
 /// let chain = Chain {
 /// 	label: "q".to_owned(),
-/// 	base: 0,
-/// 	rungs: rungs.iter().map(|&r| map.get(&mut solver, r)).collect(),
+/// 	description: String::new(),
+/// 	q: map.get(&mut solver, q),
+/// 	lb: 0,
+/// 	ub: 3,
 /// };
 ///
 /// let report = resolve_chain(&mut solver, &chain, &[]);
@@ -732,131 +906,118 @@ fn chain_probe(
 /// assert_eq!(report.band, Some((0, 2)));
 /// ```
 pub fn resolve_chain(slv: &mut Solver, chain: &Chain, base: &[View<bool>]) -> ChainReport {
-	let rungs = &chain.rungs;
-	let n = rungs.len();
+	let q = chain.q;
+	let mut probes = 0;
+	let mut probe = |slv: &mut Solver, test| {
+		probes += 1;
+		chain_probe(slv, base, q, test)
+	};
 
-	// Feasibility and the initial harvest.
-	let first = match chain_probe(slv, base, rungs, None) {
-		Probe::Unsat(_) => {
+	// Feasibility and the initial harvest: `q0` is a reachable value of `q`.
+	let q0 = match probe(slv, None) {
+		ChainProbe::Unsat => {
 			return ChainReport {
 				feasible: false,
 				range: None,
 				band: None,
 				interrupted: false,
+				vmin_bounds: None,
+				vmax_bounds: None,
+				probes,
 			};
 		}
-		Probe::Unknown => {
+		ChainProbe::Unknown => {
 			return ChainReport {
 				feasible: true,
 				range: None,
 				band: None,
 				interrupted: true,
+				vmin_bounds: None,
+				vmax_bounds: None,
+				probes,
 			};
 		}
-		Probe::Sat(values) => values,
+		ChainProbe::Sat(v) => v,
 	};
-	if n == 0 {
-		// No rungs to classify: feasible, but there is nothing to bound.
-		return ChainReport {
-			feasible: true,
-			range: None,
-			band: None,
-			interrupted: false,
-		};
-	}
-	debug_assert_chain(&first);
-	// The step of the feasibility witness: rungs below it are witnessed `false`
-	// (so brave-false), rungs from it on are witnessed `true` (so brave-true).
-	let step0 = first_true(&first);
-	debug_assert!(
-		step0 < n,
-		"the top rung of a chain must be reachable as true (q <= ub holds always)"
-	);
 
-	// Lower endpoint: the smallest rung index whose `true` polarity is reachable
-	// (this index is `vmin - base`). Brave-true is non-decreasing in the index,
-	// and the feasibility witness already proves it at `step0`, so search
-	// `[0, step0]`.
-	let mut lo = 0;
-	let mut hi = step0;
+	// Lower endpoint: the smallest reachable value `vmin`, in `[lb, q0]`.
+	// `[lo, hi]` brackets it throughout: UNSAT of `q <= mid` proves `vmin > mid`,
+	// and a SAT witness reaching `w <= mid` proves `vmin <= w`. So on interrupt
+	// the bracket is a sound partial answer. Until the upper search runs, the
+	// feasibility witness alone bounds `vmax` in `[q0, ub]` (it reaches `q0`, and
+	// `q <= ub` always holds).
+	let mut lo = chain.lb;
+	let mut hi = q0;
 	let mut interrupted = false;
 	while lo < hi {
 		let mid = lo + (hi - lo) / 2;
-		match chain_probe(slv, base, rungs, Some(rungs[mid])) {
-			Probe::Sat(values) => {
-				debug_assert_chain(&values);
-				// The witness satisfies rung `mid`, so its step is a brave-true index
-				// no larger than `mid`: jump straight to it.
-				hi = first_true(&values).min(mid);
-			}
-			Probe::Unsat(_) => lo = mid + 1,
-			Probe::Unknown => {
-				interrupted = true;
-				break;
-			}
-		}
-	}
-	if interrupted || lo >= n {
-		// A probe was cut off, or no rung's `true` polarity is reachable (a
-		// degenerate chain that fails to bound the quantity from above): there is
-		// no pinned range to report either way.
-		return ChainReport {
-			feasible: true,
-			range: None,
-			band: None,
-			interrupted,
-		};
-	}
-	let low_idx = lo;
-
-	// Upper endpoint: the number of rungs whose `false` polarity is reachable
-	// (this count is `vmax - base`, i.e. the largest such index plus one).
-	// Brave-false is non-increasing in the index, and the feasibility witness
-	// proves it on `[0, step0)`, so the brave-false prefix has length at least
-	// `step0`.
-	let mut lo = step0;
-	let mut hi = n;
-	while lo < hi {
-		let mid = lo + (hi - lo) / 2;
-		match chain_probe(slv, base, rungs, Some(!rungs[mid])) {
-			Probe::Sat(values) => {
-				debug_assert_chain(&values);
-				// The witness violates rung `mid`, so every rung below its step is
-				// witnessed `false`: the brave-false prefix reaches at least there.
-				lo = first_true(&values).max(mid + 1);
-			}
-			Probe::Unsat(_) => hi = mid,
-			Probe::Unknown => {
+		let test = q.lit(slv, IntLitMeaning::Less(mid + 1)); // q <= mid
+		match probe(slv, Some(test)) {
+			// The witness reaches a value `w <= mid`: jump straight to it.
+			ChainProbe::Sat(w) => hi = w.min(mid),
+			ChainProbe::Unsat => lo = mid + 1,
+			ChainProbe::Unknown => {
 				interrupted = true;
 				break;
 			}
 		}
 	}
 	if interrupted {
+		// Cut off mid-search: report the brackets rather than discarding the work.
 		return ChainReport {
 			feasible: true,
 			range: None,
 			band: None,
 			interrupted: true,
+			vmin_bounds: Some((lo, hi)),
+			vmax_bounds: Some((q0, chain.ub)),
+			probes,
 		};
 	}
-	let brave_false = lo;
+	let vmin = lo;
 
-	let vmin = chain.base + low_idx as IntVal;
-	let (vmax, band) = if brave_false == 0 {
-		// No rung's `false` polarity is reachable: the quantity is determined.
-		(vmin, None)
-	} else {
-		let high_idx = brave_false - 1;
-		let vmax = chain.base + high_idx as IntVal + 1;
-		let band = (low_idx <= high_idx).then(|| (vmin, chain.base + high_idx as IntVal));
-		(vmax, band)
-	};
+	// Upper endpoint: the largest reachable value `vmax`, in `[q0, ub]`. A SAT
+	// witness with `q > mid` (value `w >= mid + 1`) proves `vmax >= w`; UNSAT of
+	// `q > mid` proves `vmax <= mid`.
+	let mut lo = q0;
+	let mut hi = chain.ub;
+	while lo < hi {
+		let mid = lo + (hi - lo) / 2;
+		let test = q.lit(slv, IntLitMeaning::GreaterEq(mid + 1)); // q > mid
+		match probe(slv, Some(test)) {
+			ChainProbe::Sat(w) => lo = w.max(mid + 1),
+			ChainProbe::Unsat => hi = mid,
+			ChainProbe::Unknown => {
+				interrupted = true;
+				break;
+			}
+		}
+	}
+	if interrupted {
+		// `vmin` was pinned before the interrupt; `vmax` is bracketed by `[lo, hi]`.
+		return ChainReport {
+			feasible: true,
+			range: None,
+			band: None,
+			interrupted: true,
+			vmin_bounds: Some((vmin, vmin)),
+			vmax_bounds: Some((lo, hi)),
+			probes,
+		};
+	}
+	let vmax = lo;
+
+	// `q <= t` is a facet exactly when `vmin <= t <= vmax - 1`; the band is empty
+	// (the quantity is determined) exactly when `vmin == vmax`.
+	let band = (vmin < vmax).then_some((vmin, vmax - 1));
 	ChainReport {
 		feasible: true,
 		range: Some((vmin, vmax)),
 		band,
 		interrupted: false,
+		vmin_bounds: Some((vmin, vmin)),
+		vmax_bounds: Some((vmax, vmax)),
+		probes,
 	}
 }
 
@@ -975,6 +1136,7 @@ impl<'a> Classifier<'a> {
 					feasible: false,
 					classes: Vec::new(),
 					facets: Vec::new(),
+					probes: self.probes,
 				};
 			}
 			// No witness to harvest: every actively probed, non-constant candidate
@@ -1141,6 +1303,7 @@ impl<'a> Classifier<'a> {
 			feasible: true,
 			classes,
 			facets,
+			probes: self.probes,
 		}
 	}
 }
@@ -1151,19 +1314,21 @@ mod tests {
 
 	use crate::{
 		IntVal,
+		actions::IntDecisionActions,
 		facet::{
 			Candidate, Chain, ChainReport, Class, Classifier, FacetReport, Mode, Strategy, Weight,
 			compute_facets, compute_facets_bundled, recompute_facets, recompute_with,
 			resolve_chain, weigh_facet, weigh_facets, weight_of,
 		},
 		model::{Model, view::View as ModelView},
-		solver::{BoolView, Solver, Status, TerminationSignal, View},
+		solver::{BoolView, IntLitMeaning, Solver, Status, TerminationSignal, View},
 	};
 
 	/// Build a candidate from a solver view and a label.
 	fn candidate(view: View<bool>, label: &str) -> Candidate {
 		Candidate {
 			label: label.to_owned(),
+			description: String::new(),
 			view,
 		}
 	}
@@ -1588,11 +1753,8 @@ mod tests {
 			Strategy::PhasedPerCandidate,
 		);
 		let full = compute_facets(&mut slv, &candidates, &base);
-		assert_eq!(phased, plain, "phased recompute must match per-candidate");
-		assert_eq!(
-			phased, full,
-			"phased recompute must match a full computation"
-		);
+		assert_report_agrees(&phased, &plain, "phased recompute vs per-candidate");
+		assert_report_agrees(&phased, &full, "phased recompute vs full computation");
 		// `x` stays carried forced-true, `a` is forced, `b` and `c` remain facets.
 		assert_eq!(phased.classes[0], (0, Class::ForcedTrue));
 		assert_eq!(facet_labels(&phased, &candidates), vec!["b", "c"]);
@@ -1647,7 +1809,7 @@ mod tests {
 		let report_ph = phased.run(Strategy::PhasedPerCandidate);
 		let probes_ph = phased.probes;
 
-		assert_eq!(report_plain, report_ph, "strategies must agree");
+		assert_report_agrees(&report_ph, &report_plain, "phased vs per-candidate");
 		// Asserting v0 forces it and leaves v1..v5 facets.
 		assert_eq!(report_ph.facets.len(), 5);
 		assert!(
@@ -1928,6 +2090,7 @@ mod tests {
 			feasible: true,
 			classes: vec![(0, Class::Facet), (1, Class::Facet)],
 			facets: vec![0, 1],
+			probes: 0,
 		};
 		// Facet 0 became forced, facet 1's re-probe was interrupted: the weight is
 		// not yet known.
@@ -1935,6 +2098,7 @@ mod tests {
 			feasible: true,
 			classes: vec![(0, Class::ForcedTrue), (1, Class::Undetermined)],
 			facets: vec![],
+			probes: 0,
 		};
 		assert_eq!(weight_of(&parent, &interrupted), Weight::Unknown);
 		// Both facets resolved (0 forced, 1 still a facet): asserting removed one.
@@ -1942,6 +2106,7 @@ mod tests {
 			feasible: true,
 			classes: vec![(0, Class::ForcedTrue), (1, Class::Facet)],
 			facets: vec![1],
+			probes: 0,
 		};
 		assert_eq!(weight_of(&parent, &resolved), Weight::Exact(1));
 	}
@@ -1999,21 +2164,25 @@ mod tests {
 	/// brute-force oracle. This is the correctness guarantee that makes both
 	/// bundling and phase biasing pure accelerators. Only valid for feasible
 	/// models, where every candidate is classified.
+	/// Assert two [`FacetReport`]s agree on the classification. The probe count
+	/// is deliberately excluded: every resolution strategy must reach the
+	/// *same* verdict, and differ only in how many probes it took to get there
+	/// — that difference is the reason the accelerators exist.
+	fn assert_report_agrees(actual: &FacetReport, expected: &FacetReport, what: &str) {
+		assert_eq!(actual.feasible, expected.feasible, "{what}: feasibility");
+		assert_eq!(actual.classes, expected.classes, "{what}: classes");
+		assert_eq!(actual.facets, expected.facets, "{what}: facets");
+	}
+
 	fn check_strategies_agree(slv: &mut Solver, candidates: &[Candidate], base: &[View<bool>]) {
 		let per_candidate = compute_facets(slv, candidates, base);
 		let bundled = compute_facets_bundled(slv, candidates, base);
-		assert_eq!(
-			bundled, per_candidate,
-			"bundled report must equal the per-candidate report"
-		);
+		assert_report_agrees(&bundled, &per_candidate, "bundled vs per-candidate");
 		// Phase biasing only hints the solver's branching, so its report must match.
 		let modes = vec![Mode::Probe; candidates.len()];
 		let phased =
 			Classifier::new(slv, candidates, base, &modes).run(Strategy::PhasedPerCandidate);
-		assert_eq!(
-			phased, per_candidate,
-			"phased report must equal the per-candidate report"
-		);
+		assert_report_agrees(&phased, &per_candidate, "phased vs per-candidate");
 		let reference = brute_force(slv, candidates, base);
 		let per_candidate_classes: Vec<Class> =
 			per_candidate.classes.iter().map(|&(_, c)| c).collect();
@@ -2309,7 +2478,7 @@ mod tests {
 		let report_b = bundled.run(Strategy::Bundled);
 		let probes_b = bundled.probes;
 
-		assert_eq!(report_pc, report_b);
+		assert_report_agrees(&report_b, &report_pc, "bundled vs per-candidate");
 		assert_eq!(report_b.facets.len(), 6);
 		// The theoretical minimum: feasibility probe plus one satisfiable bundle.
 		assert_eq!(probes_b, 2);
@@ -2323,6 +2492,26 @@ mod tests {
 	/// independently and read off the reachable range and facet band, the
 	/// obviously correct oracle that [`resolve_chain`]'s binary searches must
 	/// agree with.
+	/// Assert that a [`resolve_chain`] report agrees with the brute-force
+	/// reference on everything semantic. The probe count is deliberately
+	/// excluded — the whole point of the binary search is that it uses fewer
+	/// probes than the reference — and the brackets are checked for
+	/// consistency instead: a completed resolution must pin both endpoints
+	/// exactly, which in turn makes `certain_band` and `possible_band`
+	/// collapse onto `band`.
+	fn assert_chain_agrees(actual: &ChainReport, expected: &ChainReport) {
+		assert_eq!(actual.feasible, expected.feasible, "feasibility");
+		assert_eq!(actual.range, expected.range, "range");
+		assert_eq!(actual.band, expected.band, "band");
+		assert_eq!(actual.interrupted, expected.interrupted, "interrupted");
+		if let Some((vmin, vmax)) = actual.range {
+			assert_eq!(actual.vmin_bounds, Some((vmin, vmin)), "vmin pinned");
+			assert_eq!(actual.vmax_bounds, Some((vmax, vmax)), "vmax pinned");
+			assert_eq!(actual.certain_band(), actual.band, "certain band");
+			assert_eq!(actual.possible_band(), actual.band, "possible band");
+		}
+	}
+
 	fn brute_force_chain(slv: &mut Solver, chain: &Chain, base: &[View<bool>]) -> ChainReport {
 		let sat = |slv: &mut Solver, test: View<bool>| {
 			matches!(
@@ -2339,61 +2528,63 @@ mod tests {
 				range: None,
 				band: None,
 				interrupted: false,
+				vmin_bounds: None,
+				vmax_bounds: None,
+				probes: 0,
 			};
 		}
-		let brave_true: Vec<bool> = chain.rungs.iter().map(|&r| sat(slv, r)).collect();
-		let brave_false: Vec<bool> = chain.rungs.iter().map(|&r| sat(slv, !r)).collect();
-		let Some(low_idx) = brave_true.iter().position(|&b| b) else {
-			// No rung is reachable as true: nothing to bound.
+		// Enumerate the reachable values of `q` one at a time.
+		let mut reachable = Vec::new();
+		for v in chain.lb..=chain.ub {
+			let eq = chain.q.lit(slv, IntLitMeaning::Eq(v));
+			if sat(slv, eq) {
+				reachable.push(v);
+			}
+		}
+		let Some(&vmin) = reachable.first() else {
+			// No value reachable — cannot happen once `base` is satisfiable, but
+			// report nothing to bound rather than panic.
 			return ChainReport {
 				feasible: true,
 				range: None,
 				band: None,
 				interrupted: false,
+				vmin_bounds: None,
+				vmax_bounds: None,
+				probes: 0,
 			};
 		};
-		let vmin = chain.base + low_idx as IntVal;
-		match brave_false.iter().rposition(|&b| b) {
-			None => ChainReport {
-				feasible: true,
-				range: Some((vmin, vmin)),
-				band: None,
-				interrupted: false,
-			},
-			Some(high_idx) => {
-				let vmax = chain.base + high_idx as IntVal + 1;
-				let band = (low_idx <= high_idx).then(|| (vmin, chain.base + high_idx as IntVal));
-				ChainReport {
-					feasible: true,
-					range: Some((vmin, vmax)),
-					band,
-					interrupted: false,
-				}
-			}
+		let vmax = *reachable.last().unwrap();
+		let band = (vmin < vmax).then_some((vmin, vmax - 1));
+		ChainReport {
+			feasible: true,
+			range: Some((vmin, vmax)),
+			band,
+			interrupted: false,
+			vmin_bounds: Some((vmin, vmin)),
+			vmax_bounds: Some((vmax, vmax)),
+			probes: 0,
 		}
 	}
 
-	/// Build a solver over an ascending Boolean chain `b_0 -> b_1 -> ... ->
-	/// b_{n-1}` (the threshold encoding of a quantity with `base = 0`), after
-	/// applying `setup` to constrain which rungs are reachable. The top rung is
-	/// forced true, mirroring `q <= ub` always holding.
-	fn bool_chain(n: usize, setup: impl FnOnce(&mut Model, &[ModelView<bool>])) -> (Solver, Chain) {
+	/// Build a solver over a free integer quantity `q` with declared domain
+	/// `lb..=ub` (the chain's search interval), after applying `setup` to
+	/// constrain which values are reachable, together with a chain over `q`.
+	fn int_chain(
+		lb: IntVal,
+		ub: IntVal,
+		setup: impl FnOnce(&mut Model, ModelView<IntVal>),
+	) -> (Solver, Chain) {
 		let mut prb = Model::default();
-		let rungs = prb.new_bool_decisions(n);
-		for w in rungs.windows(2) {
-			// b_k -> b_{k+1}, i.e. the chain is monotone in every solution.
-			prb.proposition(Formula::Or(vec![(!w[0]).into(), w[1].into()]))
-				.post()
-				.unwrap();
-		}
-		// The top threshold holds always (q <= ub).
-		prb.proposition(Formula::Atom(rungs[n - 1])).post().unwrap();
-		setup(&mut prb, &rungs);
+		let q = prb.new_int_decision(lb..=ub);
+		setup(&mut prb, q);
 		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
 		let chain = Chain {
 			label: "q".to_owned(),
-			base: 0,
-			rungs: rungs.iter().map(|&r| map.get(&mut slv, r)).collect(),
+			description: String::new(),
+			q: map.get(&mut slv, q),
+			lb,
+			ub,
 		};
 		(slv, chain)
 	}
@@ -2402,73 +2593,61 @@ mod tests {
 	/// 1`, `q <= 2` is a facet, while `q <= 3` is forced true.
 	#[test]
 	fn free_chain_makes_interior_thresholds_facets() {
-		let (mut slv, chain) = bool_chain(4, |_, _| {});
+		let (mut slv, chain) = int_chain(0, 3, |_, _| {});
 		let report = resolve_chain(&mut slv, &chain, &[]);
 		assert!(report.feasible);
 		assert_eq!(report.range, Some((0, 3)));
 		assert_eq!(report.band, Some((0, 2)));
-		assert_eq!(report, brute_force_chain(&mut slv, &chain, &[]));
+		assert_chain_agrees(&report, &brute_force_chain(&mut slv, &chain, &[]));
 	}
 
-	/// A genuine integer variable with reified threshold rungs resolves the
-	/// same way as the synthetic Boolean chain, confirming the rung semantics.
+	/// A quantity whose domain does not start at zero: the range and band are
+	/// reported in the quantity's own value terms.
 	#[test]
-	fn integer_backed_chain_resolves() {
-		let mut prb = Model::default();
-		let q = prb.new_int_decision(0..=3);
-		let rungs: Vec<ModelView<bool>> = (0..=3).map(|k| prb.linear(q).le(k).reify()).collect();
-		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
-		let chain = Chain {
-			label: "q".to_owned(),
-			base: 0,
-			rungs: rungs.iter().map(|&r| map.get(&mut slv, r)).collect(),
-		};
+	fn chain_over_a_shifted_domain_resolves() {
+		let (mut slv, chain) = int_chain(5, 8, |_, _| {});
 		let report = resolve_chain(&mut slv, &chain, &[]);
-		assert_eq!(report.range, Some((0, 3)));
-		assert_eq!(report.band, Some((0, 2)));
-		assert_eq!(report, brute_force_chain(&mut slv, &chain, &[]));
+		assert_eq!(report.range, Some((5, 8)));
+		assert_eq!(report.band, Some((5, 7)));
+		assert_chain_agrees(&report, &brute_force_chain(&mut slv, &chain, &[]));
 	}
 
-	/// When the lowest thresholds are infeasible (e.g. a pigeonhole soft
-	/// constraint where `q = 0` cannot be reached), the band starts above zero:
-	/// the worked example with `vmin = 1`, `vmax = 3`, band `q <= 1 .. q <= 2`.
+	/// When the lowest values are infeasible (e.g. a pigeonhole soft constraint
+	/// where `q = 0` cannot be reached), the band starts above zero: the worked
+	/// example with `vmin = 1`, `vmax = 3`, band `q <= 1 .. q <= 2`.
 	#[test]
 	fn pigeonhole_chain_softens_before_a_facet() {
-		let (mut slv, chain) = bool_chain(4, |prb, rungs| {
+		let (mut slv, chain) = int_chain(0, 3, |prb, q| {
 			// `q <= 0` is unreachable: the quantity is at least 1.
-			prb.proposition(Formula::Not(Box::new(Formula::Atom(rungs[0]))))
-				.post()
-				.unwrap();
+			prb.linear(q).ge(1).post().unwrap();
 		});
 		let report = resolve_chain(&mut slv, &chain, &[]);
 		assert_eq!(report.range, Some((1, 3)));
 		assert_eq!(report.band, Some((1, 2)));
-		assert_eq!(report, brute_force_chain(&mut slv, &chain, &[]));
+		assert_chain_agrees(&report, &brute_force_chain(&mut slv, &chain, &[]));
 	}
 
 	/// A determined quantity (`vmin == vmax`) has an empty facet band: no
 	/// threshold splits the solutions.
 	#[test]
 	fn determined_chain_has_no_facets() {
-		let (mut slv, chain) = bool_chain(4, |prb, rungs| {
-			// `q >= 1` and `q <= 1` pin the quantity to exactly 1.
-			prb.proposition(Formula::Not(Box::new(Formula::Atom(rungs[0]))))
-				.post()
-				.unwrap();
-			prb.proposition(Formula::Atom(rungs[1])).post().unwrap();
+		let (mut slv, chain) = int_chain(0, 3, |prb, q| {
+			// Pin the quantity to exactly 1.
+			prb.linear(q).eq(1).post().unwrap();
 		});
 		let report = resolve_chain(&mut slv, &chain, &[]);
 		assert_eq!(report.range, Some((1, 1)));
 		assert_eq!(report.band, None);
-		assert_eq!(report, brute_force_chain(&mut slv, &chain, &[]));
+		assert_chain_agrees(&report, &brute_force_chain(&mut slv, &chain, &[]));
 	}
 
 	/// A base that makes the model infeasible reports an infeasible chain.
 	#[test]
-	fn infeasible_base_chain_reports_infeasible() {
-		let (mut slv, chain) = bool_chain(4, |_, _| {});
-		// The top rung is forced true, so assuming its negation is infeasible.
-		let report = resolve_chain(&mut slv, &chain, &[!chain.rungs[3]]);
+	fn infeasible_chain_reports_infeasible() {
+		let (mut slv, chain) = int_chain(0, 3, |_, _| {});
+		// Assume `q >= 4`, impossible for a 0..3 quantity, so the base is UNSAT.
+		let impossible = chain.q.lit(&mut slv, IntLitMeaning::GreaterEq(4));
+		let report = resolve_chain(&mut slv, &chain, &[impossible]);
 		assert!(!report.feasible);
 		assert_eq!(report.range, None);
 		assert_eq!(report.band, None);
@@ -2478,7 +2657,7 @@ mod tests {
 	/// than a guessed boundary.
 	#[test]
 	fn interrupted_chain_is_reported_honestly() {
-		let (mut slv, chain) = bool_chain(4, |_, _| {});
+		let (mut slv, chain) = int_chain(0, 3, |_, _| {});
 		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
 		let report = resolve_chain(&mut slv, &chain, &[]);
 		assert!(report.interrupted);
@@ -2486,18 +2665,123 @@ mod tests {
 		assert_eq!(report.band, None);
 	}
 
+	/// An interrupted resolution still reports what it proved. The binary
+	/// searches maintain a sound bracket on each endpoint, so however early the
+	/// interrupt lands, the brackets must *contain* the true endpoints and the
+	/// certain band must be a *subset* of the true band — a partial answer that
+	/// is never wrong, only incomplete.
+	///
+	/// The terminate callback fires after a varying number of invocations,
+	/// which cuts the search off at different points; the invariant is
+	/// asserted at every one of them rather than pinning one particular
+	/// bracket, since when the solver consults the callback is not part of its
+	/// contract.
+	#[test]
+	fn an_interrupted_chain_reports_sound_partial_bounds() {
+		// The reference answer, resolved without interference.
+		let (mut slv, chain) = int_chain(0, 7, |_, _| {});
+		let full = resolve_chain(&mut slv, &chain, &[]);
+		let (vmin, vmax) = full.range.expect("the reference chain resolves");
+		let (band_lo, band_hi) = full.band.expect("the reference chain has a band");
+
+		for budget in 0..24 {
+			let (mut slv, chain) = int_chain(0, 7, |_, _| {});
+			let calls = std::cell::Cell::new(0_usize);
+			slv.set_terminate_callback(Some(move || {
+				calls.set(calls.get() + 1);
+				if calls.get() > budget {
+					TerminationSignal::Terminate
+				} else {
+					TerminationSignal::Continue
+				}
+			}));
+			let report = resolve_chain(&mut slv, &chain, &[]);
+			if !report.interrupted {
+				// Enough budget to finish: the answer must be the exact one.
+				assert_eq!(report.range, full.range, "budget {budget}: range");
+				assert_eq!(report.band, full.band, "budget {budget}: band");
+				continue;
+			}
+			// Interrupted: whatever it reports must bracket the truth.
+			if let Some((lo, hi)) = report.vmin_bounds {
+				assert!(
+					lo <= vmin && vmin <= hi,
+					"budget {budget}: vmin {vmin} outside reported bracket [{lo}, {hi}]"
+				);
+			}
+			if let Some((lo, hi)) = report.vmax_bounds {
+				assert!(
+					lo <= vmax && vmax <= hi,
+					"budget {budget}: vmax {vmax} outside reported bracket [{lo}, {hi}]"
+				);
+			}
+			if let Some((lo, hi)) = report.certain_band() {
+				assert!(
+					band_lo <= lo && hi <= band_hi,
+					"budget {budget}: certain band [{lo}, {hi}] escapes the true band \
+					 [{band_lo}, {band_hi}]"
+				);
+			}
+			if let Some((lo, hi)) = report.possible_band() {
+				assert!(
+					lo <= band_lo && band_hi <= hi,
+					"budget {budget}: possible band [{lo}, {hi}] does not contain the true \
+					 band [{band_lo}, {band_hi}]"
+				);
+			}
+		}
+	}
+
+	/// The two binary searches resolve a wide domain in `O(log(ub - lb))`
+	/// probes, far fewer than the one-probe-per-value a naive scan would need.
+	#[test]
+	fn a_chain_resolves_in_logarithmically_many_probes() {
+		let (mut slv, chain) = int_chain(0, 63, |_, _| {});
+		let report = resolve_chain(&mut slv, &chain, &[]);
+		assert_eq!(report.range, Some((0, 63)));
+		// One feasibility probe plus two searches over 64 values: comfortably
+		// under the 64 a value-by-value scan would take.
+		assert!(
+			report.probes <= 2 * 7 + 1,
+			"resolving a 64-value domain took {} probes",
+			report.probes
+		);
+	}
+
+	/// The payoff of on-demand bounds: a wide-domain quantity resolves to its
+	/// exact endpoints in a logarithmic number of probes, with nothing
+	/// materialised — the old per-value rung encoding could not build this at
+	/// all.
+	#[test]
+	fn wide_domain_chain_resolves_without_materialisation() {
+		let (mut slv, chain) = int_chain(0, 1_000_000, |_, _| {});
+		let report = resolve_chain(&mut slv, &chain, &[]);
+		assert_eq!(report.range, Some((0, 1_000_000)));
+		assert_eq!(report.band, Some((0, 999_999)));
+		// Two binary searches over ~2^20 values: a few dozen probes, not a
+		// million rungs.
+		assert!(
+			report.probes <= 2 * 21 + 1,
+			"resolving a million-value domain took {} probes",
+			report.probes
+		);
+	}
+
 	/// Asserting a chain bound clamps the band from one end: pinning `q <= 1`
-	/// (asserting rung 1) collapses the band to nothing, while pinning `q >= 1`
-	/// (negating rung 0) only lifts its lower end.
+	/// collapses the band to the determined value, while pinning `q >= 1` only
+	/// lifts its lower end. The bound literal is minted on demand, as the
+	/// session does when a user asserts it.
 	#[test]
 	fn asserting_a_chain_bound_clamps_the_band() {
-		let (mut slv, chain) = bool_chain(4, |_, _| {});
+		let (mut slv, chain) = int_chain(0, 3, |_, _| {});
 		// Pin q <= 1: vmax drops to 1, leaving the determined value 1.
-		let upper = resolve_chain(&mut slv, &chain, &[chain.rungs[1]]);
+		let upper_bound = chain.q.lit(&mut slv, IntLitMeaning::Less(2));
+		let upper = resolve_chain(&mut slv, &chain, &[upper_bound]);
 		assert_eq!(upper.range, Some((0, 1)));
 		assert_eq!(upper.band, Some((0, 0)));
-		// Pin q >= 1 (¬(q <= 0)): vmin rises to 1.
-		let lower = resolve_chain(&mut slv, &chain, &[!chain.rungs[0]]);
+		// Pin q >= 1: vmin rises to 1.
+		let lower_bound = chain.q.lit(&mut slv, IntLitMeaning::GreaterEq(1));
+		let lower = resolve_chain(&mut slv, &chain, &[lower_bound]);
 		assert_eq!(lower.range, Some((1, 3)));
 		assert_eq!(lower.band, Some((1, 2)));
 	}

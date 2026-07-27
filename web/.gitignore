@@ -1,0 +1,7 @@
+# Copied build outputs (regenerate with web/sync-assets.sh).
+# Sources: cargo build -p huub-wasm (vendor/) and examples/vrp-facets/build-assets.sh (assets/).
+/vendor/
+/assets/
+
+# The self-contained single-file build (regenerate with web/build-standalone.sh).
+/huub-facets-standalone.html

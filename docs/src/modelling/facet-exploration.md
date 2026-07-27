@@ -312,7 +312,7 @@ function var int: soft_alldiff(array[int] of var int: x) =
     sum (i, j in index_set(x) where i < j) (bool2int(x[i] = x[j]));
 ```
 
-Each threshold `viol <= i` is then an ordinary Boolean facet candidate, and together they form a **chain**: `viol <= i` implies `viol <= i+1` in every solution. The `::facet` annotation on an integer variable builds this whole ladder for you:
+Each threshold `viol <= i` is then a facet candidate, and together they form a **chain**: `viol <= i` implies `viol <= i+1` in every solution. The `::facet` annotation on an integer variable sets this up for you:
 
 ```mzn
 array[1..3] of var 1..2: x;
@@ -322,9 +322,9 @@ var 0..3: viol ::facet = soft_alldiff(x);
 Two things to note about the declaration:
 
 - The annotation goes on the **variable name**, before the `=`, like any declaration annotation — `var 0..3: viol ::facet = …`, not `… = soft_alldiff(x) ::facet`.
-- The variable needs a **finite domain** (`var 0..3:`, not bare `var int:`): the ladder enumerates one rung per value `i` in `lb(viol)..ub(viol)`, which must be finite. (Under the hood, `::facet` on an integer lowers to a `huub_facet_chain` predicate; you can also write that call directly if you prefer.)
+- The variable needs a **finite domain** (`var 0..3:`, not bare `var int:`): its bounds `lb(viol)..ub(viol)` are the interval Huub searches, so they must be finite. (Under the hood, `::facet` on an integer lowers to a `huub_facet_chain` predicate; you can also write that call directly if you prefer.) The domain may be **wide** — nothing is materialised per value, so `var 0..1000000: cost ::facet` is as cheap as a small one.
 
-Because the rungs are ordered, Huub does not probe them one by one. The whole ladder's facet structure is fixed by the **reachable range** `[vmin, vmax]` of the quantity — the threshold `viol <= i` is a facet exactly when `vmin ≤ i ≤ vmax − 1` — so two binary searches over the rungs pin it in a logarithmic number of probes, however fine the ladder.
+Huub does not probe every threshold. The whole chain's facet structure is fixed by the **reachable range** `[vmin, vmax]` of the quantity — the threshold `viol <= i` is a facet exactly when `vmin ≤ i ≤ vmax − 1` — so two binary searches, one for each endpoint, pin it in a logarithmic number of probes, however wide the domain. Each search assumes a bound `viol <= i` directly, minting the solver's own order-encoding literal for it on demand (the same mechanism that bounds an objective in branch-and-bound), and reads `viol`'s value from each witness to leap toward the answer.
 
 `list` reports a chain by its range and the band of thresholds that are facets:
 
@@ -373,6 +373,58 @@ A facet computation can be bounded with `--time-limit`.
 If a probe is interrupted before it finishes, the candidate it was testing is reported honestly as *undetermined* rather than guessed to be a facet or forced.
 With no limit, the classification is complete: every candidate is decided as a facet, forced true, or forced false.
 
+### Partial answers from an interrupted chain
+
+A chain does not fall back to "undetermined" as bluntly.
+Because [resolving a chain](#softening-a-constraint-into-a-facet-chain) is two binary searches, each one always holds a *bracket* on the endpoint it is converging to, and an interrupted search reports that bracket instead of discarding it:
+
+```
+$ huub facet curriculum.fzn.json --list --time-limit 1s
+spread: brave range [0..2, 5..101] (partial: interrupted), at least spread <= 2 .. spread <= 4 are facets
+%%%mzn-facet-chains: [spread=2..4?]
+```
+
+Read this as: the smallest reachable value lies somewhere in `0..2`, the largest in `5..101`, and the thresholds `spread <= 2` through `spread <= 4` are *already proven* to be facets.
+Every part of that is sound — the exact resolution of the same model gives the range `[2, 75]` and the band `spread <= 2 .. spread <= 74`, which the partial answer brackets correctly.
+The trailing `?` in the machine-readable line marks the band as partial; a bare `?` means the budget ran out before anything was established.
+
+This matters because a chain's endpoints are *optimisation* questions — `vmin` is the best achievable value of the quantity — so they can be far more expensive than Boolean candidates.
+A time limit turns a chain from all-or-nothing into an anytime computation.
+
+Note that the limit is a single budget shared by the whole computation, not a per-chain one: an expensive first chain can consume it and leave later chains with nothing.
+Order the chains you care about most first, or give each its own run.
+
+## Statistics
+
+Passing `--statistics` reports what each facet operation cost, as MiniZinc statistics blocks:
+
+```
+$ huub facet laptop.fzn.json --list --statistics
+%%%mzn-stat: blockType="facetInit"
+%%%mzn-stat: facetProbes=2
+%%%mzn-stat: facetTime=0.001076
+%%%mzn-stat: facetConflicts=15
+%%%mzn-stat: facetPropagations=3208
+%%%mzn-stat: facetCandidates=7
+%%%mzn-stat: facetChains=0
+%%%mzn-stat: facetCount=7
+%%%mzn-stat: facetChainProbes=0
+%%%mzn-stat: facetChainTime=0.0
+%%%mzn-stat-end
+```
+
+A *probe* is one call to the underlying solver — the unit of work every facet operation is built from, and a deterministic cost measure that (unlike time) does not vary between runs.
+`facetConflicts` and `facetPropagations` are deltas taken across the operation, so they attribute search effort to the operation that caused it.
+
+Three block types are emitted:
+
+- `facetInit` — the initial classification, including the first resolution of every chain. Paid once.
+- `facetStep` — a navigation step (`assert`), reported after each one. This is the latency that decides whether exploration feels interactive; it also carries `facetStackDepth` and the running `facetSteps`.
+- `facetWeigh` — a `weights` call, the most expensive operation.
+
+In the interactive session a block follows each command that solves.
+Commands that do not solve — `list`, `status`, `why`, and `withdraw` (a cache pop) — report nothing, which is itself informative: withdrawing an assertion costs no search at all.
+
 ## Using the engine from Rust
 
 The classification itself is available as a small, reusable library in the `huub::facet` module, independent of the FlatZinc front-end.
@@ -413,5 +465,5 @@ Both take a `value: bool` selecting the polarity to weigh — `true` for asserti
 They are kept separate from [`compute_facets`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets.html) precisely so that the common case stays cheap and only callers that want weights pay for them.
 Each weight is a recomputation that biases the solver's phase toward the candidates' unseen polarities, so one witness reveals many at once: this keeps the probe count down without making any probe harder, the difference between weighing a large facet set in seconds rather than minutes.
 
-A facet chain is resolved with [`resolve_chain`](https://docs.rs/huub/latest/huub/facet/fn.resolve_chain.html), which takes a [`Chain`](https://docs.rs/huub/latest/huub/facet/struct.Chain.html) — a label, a base offset, and the ascending rung views — and returns a [`ChainReport`](https://docs.rs/huub/latest/huub/facet/struct.ChainReport.html) with the reachable range and the facet band.
-It works only on the Boolean rungs, recovering each witness's step from their values, and trusts the ascending-chain property (guaranteed by the front-end) to settle the whole ladder in two binary searches; in debug builds every witness is checked for an inversion.
+A facet chain is resolved with [`resolve_chain`](https://docs.rs/huub/latest/huub/facet/fn.resolve_chain.html), which takes a [`Chain`](https://docs.rs/huub/latest/huub/facet/struct.Chain.html) — a label and the integer quantity together with the `[lb, ub]` that bounds the search — and returns a [`ChainReport`](https://docs.rs/huub/latest/huub/facet/struct.ChainReport.html) with the reachable range and the facet band.
+Its two binary searches assume the bound `q <= t` for each probed threshold, minting the order-encoding literal on demand and reading `q`'s value from each witness; nothing is materialised, so a chain over a wide domain costs only a few dozen probes.

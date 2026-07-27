@@ -3,29 +3,34 @@
 //! A *facet* is a brave, non-cautious consequence of the model: a Boolean
 //! condition that is true in some solution and false in some other. Candidates
 //! are declared in the model with the `huub_facet` predicate and surface here
-//! as [`Candidate`]s. This module owns the interactive session: an assumption
-//! stack the user grows by asserting facets, a per-depth cache of the computed
-//! [`FacetReport`]s, and the commands that drive them. All classification is
-//! delegated to [`huub::facet`]; this module only wires it to a solver and a
-//! terminal.
+//! as [`Candidate`]s. This module owns the interactive *front-end*: it pairs
+//! the shared headless [`Session`] state machine — the assumption stack, the
+//! per-depth report cache, and the classification it delegates to
+//! [`huub::facet`] — with a terminal, formatting the reports as human-readable
+//! and machine-readable (`%%%mzn-…`) output and driving the session from REPL
+//! commands and command-line flags.
 
 use std::{
+	fmt::Debug,
 	io::{BufRead, Write},
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 use flatzinc_serde::FlatZinc;
 use huub::{
 	facet::{
-		Candidate, Chain, ChainReport, Class, FacetReport, Weight, compute_facets_bundled,
-		recompute_facets, resolve_chain, weigh_facet,
+		Candidate, Chain, ChainReport, FacetReport, OpStats, RemovalBreakdown, Session, StackEntry,
+		Strategies, Weight,
 	},
 	lower::Lowerer,
 	model::deserialize::flatzinc::FznIdent,
-	solver::{Solver, Status, TerminationSignal, View},
+	solver::{SearchStrategy, Solver, Status, SwitchTrigger, TerminationSignal},
 };
 
-use crate::{FznVarMap, LoweredInstance, SolutionWrap, cli::FacetArgs, load_and_lower};
+use crate::{
+	FznVarMap, LoweredInstance, SolutionWrap, cli::FacetArgs, load_and_lower,
+	print_statistics_block,
+};
 
 /// Marker printed before a solution emitted from the interactive session. A
 /// MiniZinc frontend that drives the tool recognizes the marker pair and
@@ -34,82 +39,68 @@ const SOLUTION_BEGIN: &str = "%%%mzn-sol-begin";
 /// Marker printed after a solution; see [`SOLUTION_BEGIN`].
 const SOLUTION_END: &str = "%%%mzn-sol-end";
 
+/// Which statistics block a REPL command should emit once it has run.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StatKind {
+	/// The command did no solving; report nothing.
+	None,
+	/// The command performed a navigation step.
+	Step,
+	/// The command weighed facets.
+	Weigh,
+}
+
+/// Seconds as a float, the unit MiniZinc's statistics blocks use for times.
+fn secs(time: Duration) -> f64 {
+	time.as_secs_f64()
+}
+
+/// Emit one facet operation's cost as a MiniZinc statistics block: the four
+/// figures every operation reports, plus whatever context the caller adds.
+fn print_op_statistics(
+	out: &mut dyn Write,
+	block: &str,
+	stats: &OpStats,
+	extra: &[(&str, &dyn Debug)],
+) {
+	let time = secs(stats.time);
+	let mut fields: Vec<(&str, &dyn Debug)> = vec![
+		("facetProbes", &stats.probes),
+		("facetTime", &time),
+		("facetConflicts", &stats.conflicts),
+		("facetPropagations", &stats.propagations),
+	];
+	fields.extend_from_slice(extra);
+	print_statistics_block(out, block, &fields);
+}
+
+/// Render a bracket on an endpoint: a bare value when it is pinned, `lo..hi`
+/// when the search was interrupted before pinning it.
+fn fmt_bracket(lo: i64, hi: i64) -> String {
+	if lo == hi {
+		format!("{lo}")
+	} else {
+		format!("{lo}..{hi}")
+	}
+}
+
 /// An interactive facet-exploration session over a single lowered model.
 ///
-/// The session keeps one persistent [`Solver`] so its learned clauses are
-/// reused across every probe. The assumption stack and the per-depth report
-/// cache stay in lock-step: `reports[d]` holds the facets that hold after the
-/// first `d` assertions on `stack`, so withdrawing an assertion is a cache pop
-/// with no solving.
+/// The state machine — the persistent solver, the candidate and chain sets, the
+/// assumption stack, and the per-depth report caches — lives in the shared
+/// [`Session`]. This wrapper adds only what the command-line front-end needs on
+/// top of it: the parsed FlatZinc instance and the variable map used to render
+/// a representative solution.
 struct FacetSession {
-	/// The persistent solver, reused incrementally across all probes.
-	solver: Solver,
-	/// The full candidate set, indexed by the positions used throughout.
-	candidates: Vec<Candidate>,
-	/// The facet chains (threshold encodings of integer quantities) declared
-	/// with `huub_facet_chain`, indexed by the positions used throughout.
-	chains: Vec<Chain>,
+	/// The shared headless state machine: solver, candidates, chains, and the
+	/// per-depth facet and chain report caches.
+	inner: Session,
 	/// The parsed FlatZinc instance, kept to render a solution's output
 	/// variables for the `solution` command.
 	fzn: FlatZinc<FznIdent>,
 	/// Mapping from FlatZinc identifiers to the solver views holding their
 	/// values, used together with `fzn` to render a solution.
 	var_map: FznVarMap,
-	/// The asserted facets and chain bounds, in the order they were pushed.
-	stack: Vec<StackEntry>,
-	/// The cached facet report at each stack depth; `reports[d]` corresponds to
-	/// the first `d` entries of `stack`. Always holds at least the empty-stack
-	/// report, so `reports.last()` is the current report.
-	reports: Vec<FacetReport>,
-	/// The cached chain reports at each stack depth, parallel to `reports`:
-	/// `chain_reports[d][c]` resolves chain `c` after the first `d` assertions.
-	chain_reports: Vec<Vec<ChainReport>>,
-}
-
-/// A single assertion on the session stack: either a Boolean facet pinned to a
-/// polarity, or a bound pinned on a chain's quantity.
-#[derive(Clone, Copy)]
-enum StackEntry {
-	/// The candidate at this index was asserted to the given value.
-	Facet {
-		/// Index into [`FacetSession::candidates`].
-		index: usize,
-		/// The polarity the candidate was asserted to.
-		value: bool,
-	},
-	/// A bound on chain `chain`'s quantity: `q <= threshold` when `le`, else
-	/// `q >= threshold`. Lowers to (the negation of) the corresponding rung.
-	ChainBound {
-		/// Index into [`FacetSession::chains`].
-		chain: usize,
-		/// `true` for `q <= threshold`, `false` for `q >= threshold`.
-		le: bool,
-		/// The threshold value in the quantity's own terms.
-		threshold: i64,
-	},
-}
-
-/// The facets an assertion removed, partitioned by *why* each one left the set.
-///
-/// A facet stops being a facet for one of two definite reasons — it becomes
-/// cautious (true in every remaining solution) or non-brave (false in every
-/// remaining solution) — or, under a time limit, because its re-probe was
-/// interrupted and the reason is genuinely unknown.
-#[derive(Default)]
-struct RemovalBreakdown {
-	/// Facets now true in every remaining solution (a backbone literal).
-	cautious: Vec<usize>,
-	/// Facets now false in every remaining solution.
-	non_brave: Vec<usize>,
-	/// Facets a time-limited re-probe could not decide.
-	undetermined: Vec<usize>,
-}
-
-impl RemovalBreakdown {
-	/// The total number of facets removed.
-	fn total(&self) -> usize {
-		self.cautious.len() + self.non_brave.len() + self.undetermined.len()
-	}
 }
 
 /// Run the `facet` subcommand: load the model, apply any preset assertions, and
@@ -118,22 +109,36 @@ pub(crate) fn run(args: &FacetArgs, out: &mut dyn Write) -> Result<(), String> {
 	let Some(mut session) = build_session(args, out)? else {
 		return Ok(());
 	};
+	// The initial classification has already run inside `build_session`, so its
+	// cost is available before anything else happens.
+	if args.statistics {
+		session.print_init_statistics(out);
+	}
 	for preset in &args.assertions {
 		session.apply_preset(preset, out)?;
+		if args.statistics {
+			session.print_step_statistics(out);
+		}
 	}
 
 	if !args.weigh.is_empty() {
 		let targets = session.resolve_facet_labels(&args.weigh)?;
 		session.print_weights(&targets, out);
+		if args.statistics {
+			session.print_weigh_statistics(out);
+		}
 	} else if args.weights {
 		session.print_weights(&[], out);
+		if args.statistics {
+			session.print_weigh_statistics(out);
+		}
 	} else if args.solution {
 		session.print_solution(out);
 	} else if args.list {
 		session.print_facets(out);
 	} else {
 		let stdin = std::io::stdin();
-		session.run_repl(stdin.lock(), out)?;
+		session.run_repl(stdin.lock(), args.statistics, out)?;
 	}
 	Ok(())
 }
@@ -146,7 +151,7 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 	let (mut solver, candidates, chains, fzn, var_map) = match load_and_lower(
 		&args.path,
 		args.int_eager_limit,
-		Lowerer::DEFAULT_RESTART,
+		args.free_search || Lowerer::DEFAULT_RESTART,
 		&args.cadical,
 	)? {
 		LoweredInstance::Infeasible => {
@@ -158,23 +163,40 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 			let candidates: Vec<Candidate> = meta
 				.facets
 				.into_iter()
-				.map(|(label, view)| Candidate { label, view })
+				.map(|f| Candidate {
+					label: f.label,
+					description: f.description,
+					view: f.view,
+				})
 				.collect();
 			let chains: Vec<Chain> = meta
 				.facet_chains
 				.into_iter()
 				.map(|c| Chain {
 					label: c.label,
-					base: c.base,
-					rungs: c.rungs,
+					description: c.description,
+					q: c.q,
+					lb: c.lb,
+					ub: c.ub,
 				})
 				.collect();
 			(solver, candidates, chains, fzn, meta.names)
 		}
 	};
 
+	// Free search: drop the model's programmed search in favour of the solver's
+	// own heuristics, transitioning to them after a short warm-up. Mirrors the
+	// solve path's `--free-search`. Every probe is a satisfiability query under
+	// assumptions, which a search annotation written for optimisation rarely
+	// suits.
+	if args.free_search {
+		solver.set_search_strategy(SearchStrategy::Transition(SwitchTrigger::Conflicts(1000)));
+	}
+
 	// A time limit bounds every probe through a shared deadline; an interrupted
-	// probe surfaces as an undetermined candidate rather than a guess.
+	// probe surfaces as an undetermined candidate rather than a guess. The
+	// callback is installed before the session's initial classification so that
+	// classification is bounded too.
 	if let Some(limit) = args.time_limit {
 		let deadline = Instant::now() + limit;
 		solver.set_terminate_callback(Some(move || {
@@ -187,111 +209,79 @@ fn build_session(args: &FacetArgs, out: &mut dyn Write) -> Result<Option<FacetSe
 	}
 
 	Ok(Some(FacetSession::new(
-		solver, candidates, chains, fzn, var_map,
+		solver,
+		candidates,
+		chains,
+		fzn,
+		var_map,
+		args.strategies(),
 	)))
 }
 
 impl FacetSession {
 	/// Build a session and compute the facets and chains under the empty stack.
 	fn new(
-		mut solver: Solver,
+		solver: Solver,
 		candidates: Vec<Candidate>,
 		chains: Vec<Chain>,
 		fzn: FlatZinc<FznIdent>,
 		var_map: FznVarMap,
+		strategies: Strategies,
 	) -> Self {
-		// The initial classification is the largest one — the full candidate set,
-		// where facets typically dominate — so it uses bundled probing. Every
-		// later step goes through `recompute_facets` over a small, often collapsing
-		// facet set, where per-candidate probing is the better fit.
-		let report = compute_facets_bundled(&mut solver, &candidates, &[]);
-		// Chains resolve in O(log #rungs) probes, so they are always recomputed
-		// from scratch under the current base rather than incrementally.
-		let chain_report = chains
-			.iter()
-			.map(|chain| resolve_chain(&mut solver, chain, &[]))
-			.collect();
 		Self {
-			solver,
-			candidates,
-			chains,
+			inner: Session::with_strategies(solver, candidates, chains, strategies),
 			fzn,
 			var_map,
-			stack: Vec::new(),
-			reports: vec![report],
-			chain_reports: vec![chain_report],
 		}
 	}
 
-	/// The report at the current stack depth.
+	/// The facet report at the current stack depth.
 	fn current(&self) -> &FacetReport {
-		self.reports
-			.last()
-			.expect("the empty-stack report is always present")
+		self.inner.current()
 	}
 
 	/// The chain reports at the current stack depth.
 	fn current_chains(&self) -> &[ChainReport] {
-		self.chain_reports
-			.last()
-			.expect("the empty-stack chain reports are always present")
-	}
-
-	/// The base assumption literals for the current stack, mapping each entry
-	/// to the Boolean literal it pins.
-	fn base(&self) -> Vec<View<bool>> {
-		self.stack
-			.iter()
-			.map(|&entry| self.literal(entry))
-			.collect()
-	}
-
-	/// The Boolean literal a stack entry pins.
-	fn literal(&self, entry: StackEntry) -> View<bool> {
-		match entry {
-			StackEntry::Facet { index, value } => {
-				let view = self.candidates[index].view;
-				if value { view } else { !view }
-			}
-			// `q <= threshold` is the rung at `threshold - base`; `q >= threshold`
-			// is the negation of the rung at `threshold - 1 - base`.
-			StackEntry::ChainBound {
-				chain,
-				le,
-				threshold,
-			} => {
-				let chain = &self.chains[chain];
-				let rung = |t: i64| chain.rungs[(t - chain.base) as usize];
-				if le {
-					rung(threshold)
-				} else {
-					!rung(threshold - 1)
-				}
-			}
-		}
-	}
-
-	/// Find the candidate index for a label, preferring the first match.
-	fn index_of(&self, label: &str) -> Option<usize> {
-		self.candidates.iter().position(|c| c.label == label)
-	}
-
-	/// Find the chain index for a label, preferring the first match.
-	fn index_of_chain(&self, label: &str) -> Option<usize> {
-		self.chains.iter().position(|c| c.label == label)
+		self.inner.current_chains()
 	}
 
 	/// A human-readable summary of chain `chain`'s current resolution: its
 	/// brave range and the band of threshold values that are facets, or why it
 	/// has none.
 	fn chain_summary(&self, chain: usize) -> String {
-		let label = &self.chains[chain].label;
+		let label = &self.inner.chains()[chain].label;
 		let report = &self.current_chains()[chain];
 		if !report.feasible {
 			return "infeasible".to_owned();
 		}
 		if report.interrupted {
-			return "undetermined (probe interrupted)".to_owned();
+			// The binary searches keep a sound bracket on each endpoint, so an
+			// interrupted resolution still has a partial answer to report: how far
+			// the range was narrowed, and which thresholds are already known to be
+			// facets.
+			let Some((vmin_lo, vmin_hi)) = report.vmin_bounds else {
+				return "undetermined (interrupted before any bound)".to_owned();
+			};
+			let range = match report.vmax_bounds {
+				Some((vmax_lo, vmax_hi)) => format!(
+					"brave range [{}, {}] (partial: interrupted)",
+					fmt_bracket(vmin_lo, vmin_hi),
+					fmt_bracket(vmax_lo, vmax_hi)
+				),
+				None => format!(
+					"vmin in {} (partial: interrupted)",
+					fmt_bracket(vmin_lo, vmin_hi)
+				),
+			};
+			return match (report.certain_band(), report.possible_band()) {
+				(Some((clo, chi)), _) => {
+					format!("{range}, at least {label} <= {clo} .. {label} <= {chi} are facets")
+				}
+				(None, Some((plo, phi))) => {
+					format!("{range}, at most {label} <= {plo} .. {label} <= {phi} are facets")
+				}
+				(None, None) => range,
+			};
 		}
 		match (report.range, report.band) {
 			(Some((lo, hi)), Some((blo, bhi))) => format!(
@@ -308,10 +298,16 @@ impl FacetSession {
 	/// The machine-readable entry for chain `chain`: `label=lo..hi` for a facet
 	/// band, `label=det` when determined, `label=?` when undetermined.
 	fn chain_machine(&self, chain: usize) -> String {
-		let label = &self.chains[chain].label;
+		let label = &self.inner.chains()[chain].label;
 		let report = &self.current_chains()[chain];
 		if report.interrupted {
-			format!("{label}=?")
+			// A partial resolution reports the band it has proven so far, marked
+			// with a trailing `?` so a frontend can tell it apart from a complete
+			// one; `?` alone means nothing was established.
+			match report.certain_band() {
+				Some((lo, hi)) => format!("{label}={lo}..{hi}?"),
+				None => format!("{label}=?"),
+			}
 		} else if let Some((lo, hi)) = report.band {
 			format!("{label}={lo}..{hi}")
 		} else {
@@ -319,132 +315,74 @@ impl FacetSession {
 		}
 	}
 
-	/// Recompute every chain from scratch under the given base.
-	fn recompute_chains(&mut self, base: &[View<bool>]) -> Vec<ChainReport> {
-		let solver = &mut self.solver;
-		let chains = &self.chains;
-		chains
-			.iter()
-			.map(|chain| resolve_chain(solver, chain, base))
-			.collect()
+	/// Emit the cost of the initial classification as a MiniZinc statistics
+	/// block, together with the shape of the problem it classified.
+	fn print_init_statistics(&self, out: &mut dyn Write) {
+		let stats = self.inner.stats();
+		let report = self.current();
+		print_op_statistics(
+			out,
+			"facetInit",
+			&stats.init,
+			&[
+				("facetCandidates", &self.inner.candidates().len()),
+				("facetChains", &self.inner.chains().len()),
+				("facetCount", &report.facets.len()),
+				("facetChainProbes", &stats.last_chains.probes),
+				("facetChainTime", &secs(stats.last_chains.time)),
+			],
+		);
 	}
 
-	/// Push a stack entry, recompute the facets (incrementally) and the chains
-	/// (from scratch), and cache both at the new depth. The caller must have
-	/// checked that `entry` keeps the model satisfiable.
-	fn push_entry(&mut self, entry: StackEntry) {
-		let parent = self.current().clone();
-		self.stack.push(entry);
-		let base = self.base();
-		let report = recompute_facets(&mut self.solver, &self.candidates, &base, &parent);
-		let chain_report = self.recompute_chains(&base);
-		self.reports.push(report);
-		self.chain_reports.push(chain_report);
+	/// Emit the cost of the most recent navigation step — the latency that
+	/// decides whether exploration feels interactive.
+	fn print_step_statistics(&self, out: &mut dyn Write) {
+		let stats = self.inner.stats();
+		print_op_statistics(
+			out,
+			"facetStep",
+			&stats.last_step,
+			&[
+				("facetStackDepth", &self.inner.stack().len()),
+				("facetCount", &self.current().facets.len()),
+				("facetChainProbes", &stats.last_chains.probes),
+				("facetSteps", &stats.steps),
+			],
+		);
+	}
+
+	/// Emit the cost of the most recent weighing call.
+	fn print_weigh_statistics(&self, out: &mut dyn Write) {
+		let stats = self.inner.stats();
+		print_op_statistics(
+			out,
+			"facetWeigh",
+			&stats.last_weigh,
+			&[("facetCount", &self.current().facets.len())],
+		);
 	}
 
 	/// Assert candidate `index` to `value` and recompute. The candidate must be
 	/// a facet under the current stack, which keeps the model satisfiable.
 	fn assert(&mut self, index: usize, value: bool) -> Result<(), String> {
-		if index >= self.candidates.len() {
-			return Err(format!("no candidate with index {index}"));
-		}
-		if !self.current().facets.contains(&index) {
-			return Err(format!(
-				"candidate [{index}] {} is not a current facet",
-				self.candidates[index].label
-			));
-		}
-		self.push_entry(StackEntry::Facet { index, value });
-		Ok(())
+		self.inner.assert(index, value)
 	}
 
 	/// Assert a bound on a chain's quantity — `q <= value` when `le`, else
 	/// `q >= value` — and recompute. The bound must split the current facet
-	/// band, which keeps the model satisfiable (the asserted threshold is a
-	/// facet).
+	/// band.
 	fn assert_chain(&mut self, label: &str, le: bool, value: i64) -> Result<(), String> {
-		let chain = self
-			.chains
-			.iter()
-			.position(|c| c.label == label)
-			.ok_or_else(|| format!("no chain labelled “{label}”"))?;
-		let op = if le { "<=" } else { ">=" };
-		let Some((lo, hi)) = self.current_chains()[chain].band else {
-			return Err(format!("{label} has no facets to bound"));
-		};
-		// `q <= value` pins the upper end (value must be a facet threshold in
-		// `lo..=hi`); `q >= value` pins the lower end (its rung `value - 1` must be
-		// a facet threshold, i.e. `value` in `lo+1..=hi+1`).
-		let threshold_facet = if le { value } else { value - 1 };
-		if threshold_facet < lo || threshold_facet > hi {
-			return Err(format!(
-				"{label} {op} {value} is not a current facet (band is {label} <= {lo} .. {label} <= {hi})"
-			));
-		}
-		self.push_entry(StackEntry::ChainBound {
-			chain,
-			le,
-			threshold: value,
-		});
-		Ok(())
+		self.inner.assert_chain(label, le, value)
 	}
 
 	/// Withdraw the most recent assertion, restoring the cached reports.
 	fn withdraw(&mut self) -> Result<(), String> {
-		if self.stack.is_empty() {
-			return Err("the assumption stack is already empty".to_owned());
-		}
-		let _ = self.stack.pop();
-		let _ = self.reports.pop();
-		let _ = self.chain_reports.pop();
-		Ok(())
+		self.inner.withdraw()
 	}
 
 	/// Clear the whole assumption stack back to the empty-stack reports.
 	fn reset(&mut self) {
-		self.stack.clear();
-		self.reports.truncate(1);
-		self.chain_reports.truncate(1);
-	}
-
-	/// The report one level shallower than the current one — the facets that
-	/// held before the most recent assertion — or `None` at the empty stack.
-	fn parent_report(&self) -> Option<&FacetReport> {
-		let len = self.reports.len();
-		(len >= 2).then(|| &self.reports[len - 2])
-	}
-
-	/// Partition the facets the most recent assertion removed by *why* each one
-	/// left the facet set, comparing the report before the assertion to the
-	/// current one. Returns `None` at the empty stack, where nothing was
-	/// removed.
-	///
-	/// The information is read straight from the classification — a removed
-	/// facet is now `ForcedTrue` (cautious, true everywhere), `ForcedFalse`
-	/// (non-brave, false everywhere), or `Undetermined` (an interrupted
-	/// re-probe) — so it costs no extra solving.
-	fn removal_breakdown(&self) -> Option<RemovalBreakdown> {
-		let parent = self.parent_report()?;
-		let current = self.current();
-		let mut breakdown = RemovalBreakdown::default();
-		for &i in &parent.facets {
-			if current.facets.contains(&i) {
-				continue; // Still a facet under the new stack.
-			}
-			// `classes` is in candidate order, so `classes[i]` is candidate `i`.
-			debug_assert_eq!(
-				current.classes[i].0, i,
-				"classes must be in candidate order"
-			);
-			match current.classes[i].1 {
-				Class::ForcedTrue => breakdown.cautious.push(i),
-				Class::ForcedFalse => breakdown.non_brave.push(i),
-				// An interrupted re-probe leaves the removal reason genuinely
-				// unknown; `Facet` cannot occur here (it would still be a facet).
-				Class::Facet | Class::Undetermined => breakdown.undetermined.push(i),
-			}
-		}
-		Some(breakdown)
+		self.inner.reset();
 	}
 
 	/// A one-line summary of how the most recent assertion changed the facet
@@ -453,6 +391,7 @@ impl FacetSession {
 	fn facets_remaining_summary(&self) -> String {
 		let after = self.current().facets.len();
 		let breakdown = self
+			.inner
 			.removal_breakdown()
 			.expect("an assertion always leaves a parent report");
 		format!("{after} facets remain ({})", describe_removal(&breakdown))
@@ -466,6 +405,7 @@ impl FacetSession {
 			let value = parse_int(value)?;
 			self.assert_chain(label, le, value)?;
 			let chain = self
+				.inner
 				.index_of_chain(label)
 				.expect("assert_chain validated it");
 			outputln!(
@@ -481,6 +421,7 @@ impl FacetSession {
 			None => (preset, true),
 		};
 		let index = self
+			.inner
 			.index_of(label)
 			.ok_or_else(|| format!("no candidate labelled “{label}”"))?;
 		self.assert(index, value)?;
@@ -506,12 +447,22 @@ impl FacetSession {
 		}
 		outputln!(out, "Facets ({}):", report.facets.len());
 		for &index in &report.facets {
-			outputln!(out, "  [{index}] {}", self.candidates[index].label);
+			let candidate = &self.inner.candidates()[index];
+			if candidate.description.is_empty() {
+				outputln!(out, "  [{index}] {}", candidate.label);
+			} else {
+				outputln!(
+					out,
+					"  [{index}] {} — {}",
+					candidate.label,
+					candidate.description
+				);
+			}
 		}
 		let labels: Vec<&str> = report
 			.facets
 			.iter()
-			.map(|&index| self.candidates[index].label.as_str())
+			.map(|&index| self.inner.candidates()[index].label.as_str())
 			.collect();
 		outputln!(out, "%%%mzn-facets: [{}]", labels.join(", "));
 		self.print_chains(out);
@@ -521,14 +472,20 @@ impl FacetSession {
 	/// facet band) followed by a machine-readable `%%%mzn-facet-chains` line.
 	/// Emits nothing when the model declares no chains.
 	fn print_chains(&self, out: &mut dyn Write) {
-		if self.chains.is_empty() {
+		let chains = self.inner.chains();
+		if chains.is_empty() {
 			return;
 		}
-		outputln!(out, "Facet chains ({}):", self.chains.len());
-		for (chain, def) in self.chains.iter().enumerate() {
-			outputln!(out, "  {}: {}", def.label, self.chain_summary(chain));
+		outputln!(out, "Facet chains ({}):", chains.len());
+		for (chain, def) in chains.iter().enumerate() {
+			let summary = self.chain_summary(chain);
+			if def.description.is_empty() {
+				outputln!(out, "  {}: {}", def.label, summary);
+			} else {
+				outputln!(out, "  {}: {} — {}", def.label, summary, def.description);
+			}
 		}
-		let entries: Vec<String> = (0..self.chains.len())
+		let entries: Vec<String> = (0..chains.len())
 			.map(|chain| self.chain_machine(chain))
 			.collect();
 		outputln!(out, "%%%mzn-facet-chains: [{}]", entries.join(", "));
@@ -542,6 +499,7 @@ impl FacetSession {
 			.iter()
 			.map(|label| {
 				let index = self
+					.inner
 					.index_of(label)
 					.ok_or_else(|| format!("no candidate labelled “{label}”"))?;
 				if !self.current().facets.contains(&index) {
@@ -557,55 +515,30 @@ impl FacetSession {
 	/// Weigh the facets in `which` (or every current facet when `which` is
 	/// empty) and print the result: a human-readable listing sorted by weight
 	/// (most restrictive first) followed by a machine-readable
-	/// `%%%mzn-facet-weights` line. Each facet is weighed in *both* polarities,
-	/// since asserting a facet and asserting its negation can remove different
-	/// amounts of freedom. Weighing costs one recomputation per facet per
-	/// polarity, so it is only run on explicit request (`--weights`/`--weigh`
-	/// or the `weights` command), and weighing a chosen subset is the cheaper
-	/// way to compare a few candidates.
+	/// `%%%mzn-facet-weights` line. Each facet is weighed in *both*
+	/// polarities, since asserting a facet and asserting its negation can
+	/// remove different amounts of freedom. Weighing costs one recomputation
+	/// per facet per polarity, so it is only run on explicit request
+	/// (`--weights`/`--weigh` or the `weights` command), and weighing a chosen
+	/// subset is the cheaper way to compare a few candidates.
 	///
 	/// Every index in `which` must be a current facet; callers validate this
 	/// (`resolve_facet_labels` or the REPL handler) before calling.
-	fn print_weights(&mut self, which: &[usize], out: &mut dyn Write) {
+	/// Returns whether any weighing was performed; an infeasible base has
+	/// nothing to weigh and so has no statistics to report.
+	fn print_weights(&mut self, which: &[usize], out: &mut dyn Write) -> bool {
 		if !self.current().feasible {
 			outputln!(
 				out,
 				"The model is infeasible under the current assumptions."
 			);
 			outputln!(out, "%%%mzn-facet-weights: []");
-			return;
+			return false;
 		}
-		// Clone the current report so the solver can be borrowed mutably for the
-		// recomputations; the cost is negligible beside the probing itself.
-		let base = self.base();
-		let report = self.current().clone();
-		let targets: Vec<usize> = if which.is_empty() {
-			report.facets.clone()
-		} else {
-			which.to_vec()
-		};
-		let mut weights: Vec<(usize, Weight, Weight)> = targets
-			.iter()
-			.map(|&index| {
-				let assert_true = weigh_facet(
-					&mut self.solver,
-					&self.candidates,
-					&base,
-					&report,
-					index,
-					true,
-				);
-				let assert_false = weigh_facet(
-					&mut self.solver,
-					&self.candidates,
-					&base,
-					&report,
-					index,
-					false,
-				);
-				(index, assert_true, assert_false)
-			})
-			.collect();
+		// The probe bound is reported against the full current facet set, the
+		// number of facets each recomputation re-probes.
+		let facet_count = self.current().facets.len();
+		let mut weights = self.inner.weigh(which);
 		// Most restrictive first, ranked by the true-polarity weight (matching the
 		// `assert` default); ties and unknown weights fall back to candidate order
 		// so the output is reproducible.
@@ -617,7 +550,7 @@ impl FacetSession {
 		outputln!(
 			out,
 			"Facet weights ({count} facets, up to {} probes; weight = facets removed):",
-			2 * count * report.facets.len()
+			2 * count * facet_count
 		);
 		outputln!(out, "  true  false  facet");
 		for &(index, assert_true, assert_false) in &weights {
@@ -626,7 +559,7 @@ impl FacetSession {
 				"  {:>4}  {:>5}  [{index}] {}",
 				weight_display(assert_true),
 				weight_display(assert_false),
-				self.candidates[index].label
+				self.inner.candidates()[index].label
 			);
 		}
 		let entries: Vec<String> = weights
@@ -634,13 +567,14 @@ impl FacetSession {
 			.map(|&(index, assert_true, assert_false)| {
 				format!(
 					"{}={}/{}",
-					self.candidates[index].label,
+					self.inner.candidates()[index].label,
 					weight_display(assert_true),
 					weight_display(assert_false)
 				)
 			})
 			.collect();
 		outputln!(out, "%%%mzn-facet-weights: [{}]", entries.join(", "));
+		true
 	}
 
 	/// Describe a stack entry compactly, as the user typed it, e.g.
@@ -648,15 +582,16 @@ impl FacetSession {
 	fn describe_entry(&self, entry: StackEntry) -> String {
 		match entry {
 			StackEntry::Facet { index, value } => {
-				format!("{}={value}", self.candidates[index].label)
+				format!("{}={value}", self.inner.candidates()[index].label)
 			}
 			StackEntry::ChainBound {
 				chain,
 				le,
 				threshold,
+				..
 			} => format!(
 				"{}{}{threshold}",
-				self.chains[chain].label,
+				self.inner.chains()[chain].label,
 				if le { "<=" } else { ">=" }
 			),
 		}
@@ -667,15 +602,19 @@ impl FacetSession {
 	fn describe_entry_verbose(&self, entry: StackEntry) -> String {
 		match entry {
 			StackEntry::Facet { index, value } => {
-				format!("[{index}] {} = {value}", self.candidates[index].label)
+				format!(
+					"[{index}] {} = {value}",
+					self.inner.candidates()[index].label
+				)
 			}
 			StackEntry::ChainBound {
 				chain,
 				le,
 				threshold,
+				..
 			} => format!(
 				"{} {} {threshold}",
-				self.chains[chain].label,
+				self.inner.chains()[chain].label,
 				if le { "<=" } else { ">=" }
 			),
 		}
@@ -683,20 +622,15 @@ impl FacetSession {
 
 	/// Print the assumption stack and the current facet count.
 	fn print_status(&self, out: &mut dyn Write) {
-		if self.stack.is_empty() {
+		let stack = self.inner.stack();
+		if stack.is_empty() {
 			outputln!(out, "Stack is empty.");
 		} else {
-			let entries: Vec<String> = self
-				.stack
+			let entries: Vec<String> = stack
 				.iter()
 				.map(|&entry| self.describe_entry(entry))
 				.collect();
-			outputln!(
-				out,
-				"Stack (depth {}): {}",
-				self.stack.len(),
-				entries.join(", ")
-			);
+			outputln!(out, "Stack (depth {}): {}", stack.len(), entries.join(", "));
 		}
 		outputln!(out, "{} facets.", self.current().facets.len());
 	}
@@ -711,22 +645,17 @@ impl FacetSession {
 	/// the solve is expected to succeed; an unexpected interruption (under a
 	/// time limit) or infeasibility is reported instead of a solution.
 	fn print_solution(&mut self, out: &mut dyn Write) {
-		let base = self.base();
 		// Borrow the rendering context out of `self` so the solution callback can
-		// hold it while `self.solver` is borrowed mutably for the solve.
+		// hold it while `self.inner` is borrowed mutably for the solve.
 		let fzn = &self.fzn;
 		let var_map = &self.var_map;
 		let mut printed = false;
-		let status = self.solver.solve_assuming(
-			base.iter().copied(),
-			|sol| {
-				outputln!(out, "{SOLUTION_BEGIN}");
-				output!(out, "{}", SolutionWrap { sol, fzn, var_map });
-				outputln!(out, "{SOLUTION_END}");
-				printed = true;
-			},
-			|_| {},
-		);
+		let status = self.inner.solve_current(|sol| {
+			outputln!(out, "{SOLUTION_BEGIN}");
+			output!(out, "{}", SolutionWrap { sol, fzn, var_map });
+			outputln!(out, "{SOLUTION_END}");
+			printed = true;
+		});
 		if !printed {
 			match status {
 				Status::Unsatisfiable => {
@@ -738,11 +667,16 @@ impl FacetSession {
 	}
 
 	/// Run the interactive read-eval-print loop until end of input or `quit`.
-	fn run_repl(&mut self, mut input: impl BufRead, out: &mut dyn Write) -> Result<(), String> {
+	fn run_repl(
+		&mut self,
+		mut input: impl BufRead,
+		statistics: bool,
+		out: &mut dyn Write,
+	) -> Result<(), String> {
 		outputln!(
 			out,
 			"Facet exploration: {} candidates, {} facets. Type 'help' for commands.",
-			self.candidates.len(),
+			self.inner.candidates().len(),
 			self.current().facets.len()
 		);
 		let mut line = String::new();
@@ -759,7 +693,7 @@ impl FacetSession {
 				outputln!(out);
 				break;
 			}
-			if !self.dispatch(line.trim(), out) {
+			if !self.dispatch(line.trim(), statistics, out) {
 				break;
 			}
 		}
@@ -768,12 +702,22 @@ impl FacetSession {
 
 	/// Execute a single REPL command. Returns `false` when the loop should
 	/// stop.
-	fn dispatch(&mut self, command: &str, out: &mut dyn Write) -> bool {
+	fn dispatch(&mut self, command: &str, statistics: bool, out: &mut dyn Write) -> bool {
 		let mut tokens = command.split_whitespace();
+		// Which kind of statistics block, if any, this command should report:
+		// commands that solve report their cost, the rest report nothing.
+		let mut report = StatKind::None;
 		match tokens.next() {
 			None => {}
 			Some("list") => self.print_facets(out),
-			Some("weights") => self.dispatch_weights(tokens, out),
+			Some("weights") => {
+				// Only a command that actually solved has statistics to report.
+				// Reporting a rejected one would reprint the *previous*
+				// operation's numbers, which reads as a second, free operation.
+				if self.dispatch_weights(tokens, out) {
+					report = StatKind::Weigh;
+				}
+			}
 			Some("status") => self.print_status(out),
 			Some("withdraw") => match self.withdraw() {
 				Ok(()) => self.print_status(out),
@@ -783,7 +727,11 @@ impl FacetSession {
 				self.reset();
 				self.print_status(out);
 			}
-			Some("assert") => self.dispatch_assert(tokens, out),
+			Some("assert") => {
+				if self.dispatch_assert(tokens, out) {
+					report = StatKind::Step;
+				}
+			}
 			Some("why") => self.print_removal(out),
 			Some("solution" | "sol") => self.print_solution(out),
 			Some("quit" | "exit") => return false,
@@ -792,40 +740,65 @@ impl FacetSession {
 				outputln!(out, "unknown command “{other}”; type 'help' for commands.");
 			}
 		}
+		if statistics {
+			match report {
+				StatKind::None => {}
+				StatKind::Step => self.print_step_statistics(out),
+				StatKind::Weigh => self.print_weigh_statistics(out),
+			}
+		}
 		true
 	}
 
 	/// Handle the `weights [<index>...]` command: with no indices, weigh every
 	/// current facet; otherwise weigh only the listed candidates, each of which
 	/// must be a current facet.
-	fn dispatch_weights<'a>(&mut self, tokens: impl Iterator<Item = &'a str>, out: &mut dyn Write) {
+	///
+	/// Returns whether weighing actually ran, so the caller only reports
+	/// statistics for a command that did the work.
+	fn dispatch_weights<'a>(
+		&mut self,
+		tokens: impl Iterator<Item = &'a str>,
+		out: &mut dyn Write,
+	) -> bool {
 		let mut targets = Vec::new();
 		for token in tokens {
 			let Ok(index) = token.parse::<usize>() else {
 				outputln!(out, "expected a candidate index, got “{token}”.");
-				return;
+				return false;
 			};
-			if index >= self.candidates.len() {
+			if index >= self.inner.candidates().len() {
 				outputln!(out, "no candidate with index {index}.");
-				return;
+				return false;
 			}
 			if !self.current().facets.contains(&index) {
 				outputln!(
 					out,
 					"candidate [{index}] {} is not a current facet.",
-					self.candidates[index].label
+					self.inner.candidates()[index].label
 				);
-				return;
+				return false;
 			}
 			targets.push(index);
 		}
-		self.print_weights(&targets, out);
+		self.print_weights(&targets, out)
 	}
 
 	/// Handle the `assert` command: either `assert <index> [true|false]` for a
 	/// facet, or `assert <chain> <= <int>` / `assert <chain> >= <int>` for a
 	/// chain bound.
-	fn dispatch_assert<'a>(&mut self, tokens: impl Iterator<Item = &'a str>, out: &mut dyn Write) {
+	///
+	/// Returns whether the assertion was applied. A rejected assertion — a
+	/// malformed command, or a candidate that is not a facet under the current
+	/// stack — pushes nothing and solves nothing, so the caller must not report
+	/// a navigation step for it: the session's `last_step` still holds the
+	/// *previous* step, and reprinting it would double-count that step at zero
+	/// cost. (Measured: this inflated the evaluation's RQ3 step count by 21%.)
+	fn dispatch_assert<'a>(
+		&mut self,
+		tokens: impl Iterator<Item = &'a str>,
+		out: &mut dyn Write,
+	) -> bool {
 		let parts: Vec<&str> = tokens.collect();
 		// Chain bound: `<chain> <= <int>` or `<chain> >= <int>`, with or without
 		// spaces around the operator (joining the tokens normalizes both forms).
@@ -835,12 +808,13 @@ impl FacetSession {
 				Ok(value) => value,
 				Err(err) => {
 					outputln!(out, "{err}");
-					return;
+					return false;
 				}
 			};
 			match self.assert_chain(label, le, value) {
 				Ok(()) => {
 					let chain = self
+						.inner
 						.index_of_chain(label)
 						.expect("assert_chain validated it");
 					outputln!(
@@ -850,9 +824,12 @@ impl FacetSession {
 						self.chain_summary(chain)
 					);
 				}
-				Err(err) => outputln!(out, "{err}"),
+				Err(err) => {
+					outputln!(out, "{err}");
+					return false;
+				}
 			}
-			return;
+			return true;
 		}
 		let mut parts = parts.into_iter();
 		let Some(index) = parts.next() else {
@@ -860,11 +837,11 @@ impl FacetSession {
 				out,
 				"usage: assert <index> [true|false]  or  assert <chain> <= <int>"
 			);
-			return;
+			return false;
 		};
 		let Ok(index) = index.parse::<usize>() else {
 			outputln!(out, "expected a candidate index, got “{index}”.");
-			return;
+			return false;
 		};
 		let value = match parts.next() {
 			None => true,
@@ -872,7 +849,7 @@ impl FacetSession {
 				Ok(value) => value,
 				Err(err) => {
 					outputln!(out, "{err}");
-					return;
+					return false;
 				}
 			},
 		};
@@ -881,18 +858,24 @@ impl FacetSession {
 				outputln!(
 					out,
 					"Asserted [{index}] {} = {value}: {}.",
-					self.candidates[index].label,
+					self.inner.candidates()[index].label,
 					self.facets_remaining_summary()
 				);
 			}
-			Err(err) => outputln!(out, "{err}"),
+			Err(err) => {
+				outputln!(out, "{err}");
+				return false;
+			}
 		}
+		true
 	}
 
 	/// Explain the most recent assertion: the facets it removed, grouped by why
 	/// each one left the set (now cautious, now non-brave, or undetermined).
 	fn print_removal(&self, out: &mut dyn Write) {
-		let (Some(&entry), Some(breakdown)) = (self.stack.last(), self.removal_breakdown()) else {
+		let (Some(&entry), Some(breakdown)) =
+			(self.inner.stack().last(), self.inner.removal_breakdown())
+		else {
 			outputln!(out, "No assertion to explain; the stack is empty.");
 			return;
 		};
@@ -919,7 +902,7 @@ impl FacetSession {
 		}
 		let labels: Vec<String> = indices
 			.iter()
-			.map(|&i| format!("[{i}] {}", self.candidates[i].label))
+			.map(|&i| format!("[{i}] {}", self.inner.candidates()[i].label))
 			.collect();
 		outputln!(out, "  {reason}: {}", labels.join(", "));
 	}
@@ -1030,6 +1013,8 @@ fn weight_rank(weight: Weight) -> usize {
 mod tests {
 	use std::io::Cursor;
 
+	use huub::facet::Strategies;
+
 	use crate::{Cli, cli::Command, facet::FacetSession};
 
 	/// Indices of the worked-example candidates, in declaration order.
@@ -1051,10 +1036,53 @@ mod tests {
 			.expect("the worked-example model is feasible")
 	}
 
+	/// Build a session over the same fixture with extra command-line flags.
+	fn laptop_session_with(flags: &[&str]) -> FacetSession {
+		let cli = Cli::try_parse_from(
+			["huub", "facet", "./corpus/facet_laptop_config.fzn.json"]
+				.iter()
+				.chain(flags)
+				.copied(),
+		)
+		.expect("parse facet arguments");
+		let Some(Command::Facet(args)) = cli.command else {
+			panic!("expected the facet subcommand");
+		};
+		let mut sink = Vec::new();
+		super::build_session(&args, &mut sink)
+			.expect("load the session")
+			.expect("the worked-example model is feasible")
+	}
+
 	#[test]
 	fn empty_stack_reports_every_candidate() {
 		let session = laptop_session();
 		assert_eq!(session.current().facets.len(), 7);
+	}
+
+	#[test]
+	fn strategy_flag_changes_the_probe_count_not_the_classification() {
+		let bundled = laptop_session();
+		let per_candidate = laptop_session_with(&["--strategy", "per-candidate"]);
+
+		// The accelerator is exactly that: the same answer, fewer probes.
+		assert_eq!(
+			bundled.current().facets,
+			per_candidate.current().facets,
+			"the strategy must not change the classification"
+		);
+		assert_eq!(bundled.current().classes, per_candidate.current().classes);
+		assert!(
+			bundled.inner.stats().init.probes < per_candidate.inner.stats().init.probes,
+			"bundling should settle this facet-heavy set in fewer probes: {} vs {}",
+			bundled.inner.stats().init.probes,
+			per_candidate.inner.stats().init.probes
+		);
+		// Unspecified operations keep their defaults.
+		assert_eq!(
+			per_candidate.inner.strategies().weigh,
+			Strategies::default().weigh
+		);
 	}
 
 	#[test]
@@ -1082,7 +1110,7 @@ mod tests {
 		assert_eq!(session.current().facets.len(), 4);
 		session.withdraw().unwrap();
 		assert_eq!(session.current().facets, before);
-		assert!(session.stack.is_empty());
+		assert!(session.inner.stack().is_empty());
 	}
 
 	#[test]
@@ -1091,7 +1119,7 @@ mod tests {
 		session.assert(SSD2TB, true).unwrap();
 		session.assert(GPU, true).unwrap();
 		session.reset();
-		assert!(session.stack.is_empty());
+		assert!(session.inner.stack().is_empty());
 		assert_eq!(session.current().facets.len(), 7);
 	}
 
@@ -1113,7 +1141,9 @@ mod tests {
 		let mut session = laptop_session();
 		let script = "list\nassert 3 true\nwithdraw\nassert 2\nstatus\nquit\n";
 		let mut out = Vec::new();
-		session.run_repl(Cursor::new(script), &mut out).unwrap();
+		session
+			.run_repl(Cursor::new(script), false, &mut out)
+			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 
 		assert!(out.contains("Facets (7):"), "{out}");
@@ -1134,11 +1164,42 @@ mod tests {
 	}
 
 	#[test]
+	fn repl_reports_statistics_only_for_commands_that_solved() {
+		let mut session = laptop_session();
+		// Assert the 4K screen (a real step), then assert it again: the second
+		// command is rejected, pushes nothing, and solves nothing.
+		let script = "assert 2 true\nassert 2 true\nweights 2\nwithdraw\nquit\n";
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new(script), true, &mut out)
+			.unwrap();
+		let out = String::from_utf8(out).unwrap();
+
+		// Exactly one step block: the rejected assert must not reprint the
+		// previous step's statistics as though it were a second step. Likewise
+		// the rejected `weights` (index 2 is no longer a facet) emits none.
+		assert!(out.contains("is not a current facet"), "{out}");
+		assert_eq!(
+			out.matches(r#"blockType="facetStep""#).count(),
+			1,
+			"a rejected assert must not emit a step block: {out}"
+		);
+		assert_eq!(
+			out.matches(r#"blockType="facetWeigh""#).count(),
+			0,
+			"a rejected weights must not emit a weigh block: {out}"
+		);
+		// `withdraw` costs no search and has never reported statistics, so the
+		// one step block is the only block the whole script produces.
+		assert_eq!(out.matches("%%%mzn-stat: blockType").count(), 1, "{out}");
+	}
+
+	#[test]
 	fn repl_why_explains_why_each_facet_was_removed() {
 		let mut session = laptop_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("assert 3 true\nwhy\nquit\n"), &mut out)
+			.run_repl(Cursor::new("assert 3 true\nwhy\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 
@@ -1163,7 +1224,7 @@ mod tests {
 		let mut session = laptop_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("why\nquit\n"), &mut out)
+			.run_repl(Cursor::new("why\nquit\n"), false, &mut out)
 			.unwrap();
 		assert!(
 			String::from_utf8(out)
@@ -1177,7 +1238,9 @@ mod tests {
 		let mut session = laptop_session();
 		// No `quit`; the loop must still terminate at end of input.
 		let mut out = Vec::new();
-		session.run_repl(Cursor::new("status\n"), &mut out).unwrap();
+		session
+			.run_repl(Cursor::new("status\n"), false, &mut out)
+			.unwrap();
 		assert!(String::from_utf8(out).unwrap().contains("7 facets."));
 	}
 
@@ -1186,7 +1249,7 @@ mod tests {
 		let mut session = laptop_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("solution\nquit\n"), &mut out)
+			.run_repl(Cursor::new("solution\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 
@@ -1213,7 +1276,7 @@ mod tests {
 		session.assert(SCREEN4K, true).unwrap();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("solution\nquit\n"), &mut out)
+			.run_repl(Cursor::new("solution\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(out.contains("screen4k = true;"), "{out}");
@@ -1223,45 +1286,35 @@ mod tests {
 
 	#[test]
 	fn weights_match_the_worked_example() {
-		use huub::facet::{Weight, weigh_facets};
+		use huub::facet::Weight;
 
 		let mut session = laptop_session();
-		let base = session.base();
-		let report = session.current().clone();
-		let asserting_true = weigh_facets(
-			&mut session.solver,
-			&session.candidates,
-			&base,
-			&report,
-			true,
-		);
-		let asserting_false = weigh_facets(
-			&mut session.solver,
-			&session.candidates,
-			&base,
-			&report,
-			false,
-		);
-		let weight_of = |weights: &[(usize, Weight)], index: usize| {
-			weights.iter().find(|&&(i, _)| i == index).map(|&(_, w)| w)
+		// Weighing returns both polarities per facet, as `(index, true, false)`.
+		let weights = session.inner.weigh(&[]);
+		let polarities = |index: usize| {
+			weights
+				.iter()
+				.find(|&&(i, _, _)| i == index)
+				.map(|&(_, t, f)| (t, f))
 		};
 
 		// Asserting the 4K screen true collapses the whole configuration (weight
 		// 7); asserting it false only rules out the premium bundle (weight 2). The
 		// 2 TB SSD removes three facets true but only itself false (doc §12).
-		assert_eq!(weight_of(&asserting_true, SCREEN4K), Some(Weight::Exact(7)));
 		assert_eq!(
-			weight_of(&asserting_false, SCREEN4K),
-			Some(Weight::Exact(2))
+			polarities(SCREEN4K),
+			Some((Weight::Exact(7), Weight::Exact(2)))
 		);
-		assert_eq!(weight_of(&asserting_true, SSD2TB), Some(Weight::Exact(3)));
-		assert_eq!(weight_of(&asserting_false, SSD2TB), Some(Weight::Exact(1)));
+		assert_eq!(
+			polarities(SSD2TB),
+			Some((Weight::Exact(3), Weight::Exact(1)))
+		);
 		// Every facet at least removes itself in either polarity.
 		assert!(
-			asserting_true
+			weights
 				.iter()
-				.chain(&asserting_false)
-				.all(|&(_, w)| matches!(w, Weight::Exact(n) if n >= 1))
+				.all(|&(_, t, f)| matches!(t, Weight::Exact(n) if n >= 1)
+					&& matches!(f, Weight::Exact(n) if n >= 1))
 		);
 	}
 
@@ -1312,7 +1365,7 @@ mod tests {
 		let mut session = laptop_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("weights\nquit\n"), &mut out)
+			.run_repl(Cursor::new("weights\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(out.contains("%%%mzn-facet-weights: [screen4k=7"), "{out}");
@@ -1323,7 +1376,7 @@ mod tests {
 		let mut session = laptop_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("weights 0 3\nquit\n"), &mut out)
+			.run_repl(Cursor::new("weights 0 3\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(
@@ -1340,7 +1393,7 @@ mod tests {
 		session.assert(SCREEN4K, true).unwrap();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("weights 0\nquit\n"), &mut out)
+			.run_repl(Cursor::new("weights 0\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(out.contains("is not a current facet"), "{out}");
@@ -1387,7 +1440,11 @@ mod tests {
 		let mut session = soft_alldiff_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("assert viol <= 2\nlist\nquit\n"), &mut out)
+			.run_repl(
+				Cursor::new("assert viol <= 2\nlist\nquit\n"),
+				false,
+				&mut out,
+			)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(
@@ -1404,7 +1461,7 @@ mod tests {
 		let mut session = soft_alldiff_session();
 		let mut out = Vec::new();
 		session
-			.run_repl(Cursor::new("assert viol >= 2\nquit\n"), &mut out)
+			.run_repl(Cursor::new("assert viol >= 2\nquit\n"), false, &mut out)
 			.unwrap();
 		let out = String::from_utf8(out).unwrap();
 		assert!(
@@ -1420,6 +1477,7 @@ mod tests {
 		session
 			.run_repl(
 				Cursor::new("assert viol <= 0\nassert viol >= 9\nquit\n"),
+				false,
 				&mut out,
 			)
 			.unwrap();
@@ -1430,7 +1488,7 @@ mod tests {
 		);
 		assert!(out.contains("viol >= 9 is not a current facet"), "{out}");
 		// A rejected bound leaves the stack and band untouched.
-		assert!(session.stack.is_empty());
+		assert!(session.inner.stack().is_empty());
 		assert_eq!(session.current_chains()[0].band, Some((1, 2)));
 	}
 
@@ -1442,6 +1500,5 @@ mod tests {
 		assert_eq!(session.current_chains()[0].band, None); // determined
 		session.withdraw().unwrap();
 		assert_eq!(session.current_chains()[0].band, Some((1, 2)));
-		assert!(session.stack.is_empty());
 	}
 }

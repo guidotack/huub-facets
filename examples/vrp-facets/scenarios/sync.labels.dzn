@@ -1,0 +1,16 @@
+instance_name = "sync";
+n_facets = 8;
+facet_label = [
+    "same_14", "same_25", "couple_12", "use_v3",
+    "same_13", "same_16", "same_36", "first_3",
+];
+facet_desc = [
+    "parcel A's two ends (1 and 4) share a van",
+    "parcel B's two ends (2 and 5) share a van",
+    "both parcels ride the same van",
+    "the small van is used at all",
+    "free customer 3 joins parcel A's van",
+    "free customer 6 joins parcel A's van",
+    "the two free customers (3 and 6) share a van",
+    "customer 3 is a route's first stop",
+];

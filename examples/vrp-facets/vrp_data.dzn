@@ -1,0 +1,36 @@
+% A small VRP instance: 6 customers, 3 vehicles, one pickup->delivery request.
+%
+% Geography (depot at the origin):
+%
+%        y
+%        6            2
+%        5    1          5
+%        4       4
+%        3
+%        2  3
+%        1
+%   -----+--------------- x
+%        0
+%       -4      6
+%
+% Customer 6 is heavy (demand 8): it fits only on vehicle 1 or 2.
+% Customers 2 and 5 are the two ends of a parcel: same van, 2 before 5.
+
+N = 6;
+K = 3;
+
+cx       = [  2,  3, -4,  1,  5, -3 ];
+cy       = [  5,  6,  2,  4,  5, -4 ];
+
+demand   = [  3,  2,  4,  3,  2,  8 ];
+svc      = [  5,  5,  5,  5,  5,  5 ];
+
+tw_early = [  0,  5,  0,  0, 20,  0 ];
+tw_late  = [100, 30,100,100, 80,100 ];
+
+cap      = [ 12, 11,  5 ];   % vehicles 1 & 2 are big; 3 is a small van
+horizon  = 100;
+
+R       = 1;
+pickup  = [ 2 ];
+deliver = [ 5 ];
