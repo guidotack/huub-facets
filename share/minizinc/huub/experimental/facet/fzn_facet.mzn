@@ -1,5 +1,17 @@
+% The modelling interface to facet exploration, in the terms of *Faceted
+% Navigation for Constraint Programming*: a `huub_facet` candidate `b` is the
+% decision variable `x^b_c` of a reified soft constraint (§"Facets for CSPs"),
+% and MiniZinc's own reification is what produces the constraint `b <-> C`
+% linking it to the property `C` the user wants to explore. A
+% `huub_facet_chain` over an integer `x` is the reified cost variable `x^z_c` of
+% a partially satisfiable soft constraint (Def. 12), whose interval facet the
+% solver recovers by probing the thresholds `x <= t` (Alg. 3).
+%
 % NOTE: no ::promise_ctx_monotone — facet candidates must be fully reified
-% (b <-> C) so that both assuming `b` and assuming `not b` are sound.
+% (b <-> C) so that both assuming `b` and assuming `not b` are sound. This is
+% the soundness condition the paper's facet test relies on: assuming `b` must
+% force `C` and assuming `not b` must force `not C`, so that a witness for
+% either polarity is a witness for the property itself.
 %
 % Each candidate carries an author-supplied `name` and `description` (one entry
 % per element of `b`). The name is a stable identifier the solver prefers over

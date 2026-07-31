@@ -263,6 +263,17 @@ pub(crate) enum CliFacetStrategy {
 	Bundled,
 }
 
+/// Facet weighing methods exposed through the CLI, mirroring
+/// `huub::facet::WeighMethod`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliWeighMethod {
+	/// Weigh each facet on its own, recomputing the facet set under it.
+	Recompute,
+	/// Weigh every facet from one shared co-occurrence relation, so a probe
+	/// answered for one facet counts for all of them.
+	CoOccurrence,
+}
+
 /// Search strategy options exposed through the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CliSearchStrategy {
@@ -378,9 +389,18 @@ pub(crate) struct FacetArgs {
 	#[arg(long, value_enum, value_name = "strategy")]
 	pub(crate) step_strategy: Option<CliFacetStrategy>,
 	/// Resolve each weighing recomputation with this strategy instead of the
-	/// default (“phased”). See `--strategy`.
+	/// default (“phased”). See `--strategy`. Only consulted by
+	/// `--weigh-method recompute`.
 	#[arg(long, value_enum, value_name = "strategy")]
 	pub(crate) weigh_strategy: Option<CliFacetStrategy>,
+	/// Derive the weights with this method instead of the default
+	/// (“co-occurrence”).
+	///
+	/// Both methods report the same weights; they differ only in how many
+	/// probes it takes. This is a measurement knob — use it with `--statistics`
+	/// to quantify what the shared co-occurrence relation saves.
+	#[arg(long, value_enum, value_name = "method")]
+	pub(crate) weigh_method: Option<CliWeighMethod>,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, default_value_t = DEFAULT_INT_EAGER_LIMIT)]
 	pub(crate) int_eager_limit: usize,

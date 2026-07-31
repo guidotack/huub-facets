@@ -248,9 +248,9 @@ A weight is always at least one, because asserting a facet always removes at lea
 
 Each facet is weighed in *both* polarities, because asserting a facet and asserting its negation can remove very different amounts of freedom.
 
-Weighing is opt-in because it is expensive.
-Each weight costs a full recomputation of the facets under the assertion, and both polarities are weighed, so weighing the whole set costs up to two recomputations per facet — quadratically many probes in the worst case — whereas `list` computes the facets just once.
+Weighing is opt-in because it is expensive: it asks a question per pair of facets, so it is quadratic in the facet set where `list` computes the facets just once.
 Reach for it when you want to compare choices, not on every step.
+Huub shares the work across the whole set rather than weighing each facet from scratch — see [How weighing is made affordable](#how-weighing-is-made-affordable) below — which cuts the probes it needs several-fold, but the quadratic shape remains.
 
 The non-interactive `--weights` flag weighs every facet, prints them sorted with the most restrictive (by its `true` polarity) first, and exits:
 
@@ -278,7 +278,7 @@ The large battery is the mirror image: asserting it `true` rules out nothing els
 
 ### Weighing only a few candidates
 
-Because each weight costs a full recomputation, weighing all of a large facet set is expensive.
+Weighing all of a large facet set is expensive.
 When you are only deciding between a handful of candidates, weigh just those: it is linear in the number you ask for rather than quadratic in the whole set.
 In the REPL, pass the candidate indices to the `weights` command; non-interactively, use the repeatable `--weigh LABEL` option:
 
@@ -298,8 +298,22 @@ Each candidate you name must be a current facet, the same requirement as `assert
 This is the same contrast as before, but now you can see it *without* having to assert and withdraw each candidate in turn.
 The GPU again shows the asymmetry: weight 2 asserted `true`, but weight 4 asserted `false`.
 
-If a weight's recomputation is interrupted by `--time-limit`, the weight is reported as `?` rather than guessed, the same honesty as an undetermined class.
+If the probes behind a weight are cut short by `--time-limit`, the weight is reported as `?` rather than guessed, the same honesty as an undetermined class.
 The machine-readable `%%%mzn-facet-weights` line mirrors `%%%mzn-facets`, pairing each facet label with its two weights as `true/false` (either of which may be `?`).
+
+### How weighing is made affordable
+
+Whether a facet survives the assertion of another one is a question about a *pair* of choices: the candidate `c` is still open after asserting `f` exactly when `f` can hold together with `c` in one solution and with `not c` in another, and is forced — removed — otherwise.
+So a weight never needs the facets recomputed from scratch; it only needs to know which pairs of choices are compatible.
+
+Huub therefore weighs the whole set from one shared record of that compatibility relation.
+Two things make it fill quickly.
+Compatibility is symmetric, so a question answered while weighing one facet is already answered for the other.
+And every solution the solver finds along the way assigns *every* candidate at once, which witnesses a whole group of mutually compatible choices in a single solve — so most pairs are settled without ever being asked about directly, and only the genuinely incompatible ones cost a solve of their own.
+The two polarities of a facet read the same record, and so does every other facet, which is why weighing an entire set costs far less than weighing each of its facets in turn.
+
+The weights are the same either way — this is purely an accelerator, and the alternative is still available as `--weigh-method recompute` for comparison — but on real models it cuts the number of solves by roughly three- to sevenfold.
+The remaining cost is the price of each individual solve, which is a property of the model rather than of weighing.
 
 ## Softening a constraint into a facet chain
 
@@ -460,10 +474,12 @@ It pays off when facets dominate the candidate set; the interactive `assert` ste
 
 After asserting a facet, [`recompute_facets`](https://docs.rs/huub/latest/huub/facet/fn.recompute_facets.html) reuses the previous report and, by monotonicity, only re-examines the candidates that were facets before — far fewer probes than a full recomputation.
 
-The weights are exposed as [`weigh_facets`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facets.html), which takes a report and returns a [`Weight`](https://docs.rs/huub/latest/huub/facet/enum.Weight.html) for each of its facets, and [`weigh_facet`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facet.html) for weighing a single facet of interest.
-Both take a `value: bool` selecting the polarity to weigh — `true` for asserting the facet, `false` for asserting its negation — so a caller can ask for either or, like the `weights` command, both.
-They are kept separate from [`compute_facets`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets.html) precisely so that the common case stays cheap and only callers that want weights pay for them.
-Each weight is a recomputation that biases the solver's phase toward the candidates' unseen polarities, so one witness reveals many at once: this keeps the probe count down without making any probe harder, the difference between weighing a large facet set in seconds rather than minutes.
+The weights are exposed as [`weigh_facets_together`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facets_together.html), which takes a report and returns both polarities' [`Weight`](https://docs.rs/huub/latest/huub/facet/enum.Weight.html) for each facet it is asked about, derived from one shared co-occurrence relation.
+This is what the `weights` command uses, and what makes weighing a whole set affordable: a probe answered for one facet counts for every other facet, and for both polarities, instead of being thrown away with each recomputation.
+
+For weighing a single facet in isolation there is [`weigh_facet`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facet.html), and [`weigh_facets`](https://docs.rs/huub/latest/huub/facet/fn.weigh_facets.html) for a whole report; both take a `value: bool` selecting the polarity — `true` for asserting the facet, `false` for asserting its negation — and each weight is a phase-biased recomputation of the facet set under that assertion.
+They report the same weights as the shared relation does, so they double as its reference implementation; [`WeighMethod`](https://docs.rs/huub/latest/huub/facet/enum.WeighMethod.html) selects which a [`Session`](https://docs.rs/huub/latest/huub/facet/struct.Session.html) uses.
+All of them are kept separate from [`compute_facets`](https://docs.rs/huub/latest/huub/facet/fn.compute_facets.html) precisely so that the common case stays cheap and only callers that want weights pay for them.
 
 A facet chain is resolved with [`resolve_chain`](https://docs.rs/huub/latest/huub/facet/fn.resolve_chain.html), which takes a [`Chain`](https://docs.rs/huub/latest/huub/facet/struct.Chain.html) — a label and the integer quantity together with the `[lb, ub]` that bounds the search — and returns a [`ChainReport`](https://docs.rs/huub/latest/huub/facet/struct.ChainReport.html) with the reachable range and the facet band.
 Its two binary searches assume the bound `q <= t` for each probed threshold, minting the order-encoding literal on demand and reading `q`'s value from each witness; nothing is materialised, so a chain over a wide domain costs only a few dozen probes.

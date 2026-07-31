@@ -1,6 +1,7 @@
 //! WebAssembly bindings for Huub's facet exploration: a headless facet-session
-//! API exposed over a small C ABI for the browser-based facet demo
-//! (`docs/design/facet-web-demo.md`).
+//! API exposed over a small C ABI for the browser-based facet explorer
+//! (`playground/README.md`) — the interface shown in Fig. 1 of *Faceted
+//! Navigation for Constraint Programming*.
 //!
 //! The crate drives the shared [`huub::facet::Session`] state machine — the
 //! same one the `huub facet` CLI uses — from JavaScript. Because the

@@ -1,7 +1,8 @@
 # huub-wasm
 
-WebAssembly bindings for Huub's facet exploration, for the browser-based facet demo
-(`docs/design/facet-web-demo.md`). The crate drives the shared `huub::facet::Session` state
+WebAssembly bindings for Huub's facet exploration, for the browser-based facet explorer
+(`playground/README.md`), the interface shown in Fig. 1 of *Faceted Navigation for Constraint
+Programming*. The crate drives the shared `huub::facet::Session` state
 machine — the same one the `huub facet` CLI uses — from JavaScript, exposing the full headless
 session API (init / list / weights / assert / assertChain / withdraw / reset / solution) as JSON in
 and JSON out over a small C ABI.

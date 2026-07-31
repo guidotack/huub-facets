@@ -9,6 +9,28 @@
 //! [`huub::facet`] — with a terminal, formatting the reports as human-readable
 //! and machine-readable (`%%%mzn-…`) output and driving the session from REPL
 //! commands and command-line flags.
+//!
+//! # Relation to the paper
+//!
+//! This is the interactive command-line interface reported in the
+//! "Implementation and Evaluation" section of *Faceted Navigation for
+//! Constraint Programming*, and the tool its experiments drive (the harness
+//! runs the one-shot flags for classification and weighing, and the REPL for
+//! navigation walks). Its commands are the paper's operations on a track `δ`:
+//!
+//! | Command | Paper |
+//! |---|---|
+//! | `list` | the facets `F(I^δ)`, plus the candidates cautiously forced either way |
+//! | `assert <i> [bool]` | a navigation step, extending `δ` with an inclusive or exclusive facet |
+//! | `assert <chain> <= <n>` | a navigation step on an interval facet (Thm. 14) |
+//! | `withdraw` / `reset` | stepping back along `δ`, the primitive a redirection `δ' ∈ R(δ, f)` is built from |
+//! | `weights` | the facet-counting weight `ω_{#F}` of each available facet, in both polarities |
+//! | `why` | *beyond the paper*: which facets the last step removed, and whether each became cautious or non-brave |
+//!
+//! The `%%%mzn-stat` blocks each command emits are what the evaluation
+//! measures: `facetProbes` is the number of oracle calls the paper's algorithms
+//! count, and `facetTime` the wall-clock cost of a navigation step, i.e. the
+//! interactivity claim.
 
 use std::{
 	fmt::Debug,
@@ -21,7 +43,7 @@ use flatzinc_serde::FlatZinc;
 use huub::{
 	facet::{
 		Candidate, Chain, ChainReport, FacetReport, OpStats, RemovalBreakdown, Session, StackEntry,
-		Strategies, Strategy, Weight,
+		Strategies, Strategy, WeighMethod, Weight,
 	},
 	lower::Lowerer,
 	model::deserialize::flatzinc::FznIdent,
@@ -30,7 +52,7 @@ use huub::{
 
 use crate::{
 	FznVarMap, LoweredInstance, SolutionWrap,
-	cli::{CliFacetStrategy, FacetArgs},
+	cli::{CliFacetStrategy, CliWeighMethod, FacetArgs},
 	load_and_lower, print_statistics_block,
 };
 
@@ -1023,6 +1045,15 @@ impl From<CliFacetStrategy> for Strategy {
 	}
 }
 
+impl From<CliWeighMethod> for WeighMethod {
+	fn from(value: CliWeighMethod) -> Self {
+		match value {
+			CliWeighMethod::Recompute => WeighMethod::Recompute,
+			CliWeighMethod::CoOccurrence => WeighMethod::CoOccurrence,
+		}
+	}
+}
+
 impl FacetArgs {
 	/// The strategy each session operation should use: the default for every
 	/// operation the caller did not override.
@@ -1032,6 +1063,7 @@ impl FacetArgs {
 			init: self.strategy.map_or(default.init, Into::into),
 			step: self.step_strategy.map_or(default.step, Into::into),
 			weigh: self.weigh_strategy.map_or(default.weigh, Into::into),
+			weigh_method: self.weigh_method.map_or(default.weigh_method, Into::into),
 		}
 	}
 }
@@ -1114,7 +1146,8 @@ mod tests {
 
 	#[test]
 	fn asserting_a_high_weight_facet_collapses_the_rest() {
-		// Asserting the 4K screen forces the whole configuration (doc §12).
+		// Asserting the 4K screen forces the whole configuration (the worked example in
+		// `docs/src/modelling/facet-exploration.md`).
 		let mut session = laptop_session();
 		session.assert(SCREEN4K, true).unwrap();
 		assert!(session.current().facets.is_empty());
@@ -1123,7 +1156,8 @@ mod tests {
 	#[test]
 	fn asserting_a_low_weight_facet_keeps_others() {
 		// Asserting the 2 TB SSD only rules out the 4K screen and the premium
-		// bundle; four candidates stay facets (doc §12).
+		// bundle; four candidates stay facets (the worked example in
+		// `docs/src/modelling/facet-exploration.md`).
 		let mut session = laptop_session();
 		session.assert(SSD2TB, true).unwrap();
 		assert_eq!(session.current().facets.len(), 4);
@@ -1298,7 +1332,8 @@ mod tests {
 	#[test]
 	fn repl_solution_respects_the_current_assumptions() {
 		let mut session = laptop_session();
-		// Asserting the 4K screen forces the whole configuration (doc §12): the
+		// Asserting the 4K screen forces the whole configuration (the worked example in
+		// `docs/src/modelling/facet-exploration.md`): the
 		// printed solution must reflect the chain screen4k -> gpu -> battery.
 		session.assert(SCREEN4K, true).unwrap();
 		let mut out = Vec::new();
@@ -1327,7 +1362,8 @@ mod tests {
 
 		// Asserting the 4K screen true collapses the whole configuration (weight
 		// 7); asserting it false only rules out the premium bundle (weight 2). The
-		// 2 TB SSD removes three facets true but only itself false (doc §12).
+		// 2 TB SSD removes three facets true but only itself false (the worked example
+		// in `docs/src/modelling/facet-exploration.md`).
 		assert_eq!(
 			polarities(SCREEN4K),
 			Some((Weight::Exact(7), Weight::Exact(2)))
