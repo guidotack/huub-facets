@@ -14,6 +14,48 @@
 //! against the unmodified model plus the current base and withdrawal needs no
 //! rollback.
 //!
+//! # Relation to the paper
+//!
+//! This module implements the facet machinery of *Faceted Navigation for
+//! Constraint Programming*. Every item that realises a numbered definition,
+//! theorem or algorithm of that paper names it, so each step can be traced back
+//! to where it comes from. The shared vocabulary:
+//!
+//! - A *candidate* is the decision variable `x^b_c` of a reified soft
+//!   constraint. [`Candidate::view`] is that variable; it must be *fully*
+//!   reified for the facet test to be sound (see below).
+//! - A *probe* is one call to the paper's oracle `Solve(I ∪ {ℓ})`:
+//!   [`Solver::solve_assuming`](crate::solver::Solver::solve_assuming) under
+//!   the current base plus the literals under test. Probes, not seconds, are
+//!   the cost measure the paper's algorithms count ([`FacetReport::probes`]).
+//! - *Harvesting* (`Harvest` in Alg. 1) is recorded per candidate as the
+//!   polarities witnessed so far, and is what keeps the probe count well below
+//!   one probe per candidate.
+//! - Brave and cautious consequences `BC(I)` and `CC(I)` (Def. 4) appear as
+//!   [`Class`]: a candidate in `BC(I) \ CC(I)` is [`Class::Facet`], one in
+//!   `CC(I)` is [`Class::ForcedTrue`], and one whose negation is in `CC(I)` is
+//!   [`Class::ForcedFalse`].
+//! - One [`Class::Facet`] candidate accounts for both an inclusive facet in
+//!   `F⁺(I)` and its exclusive counterpart in `F⁻(I)`, so
+//!   [`facets`](FacetReport::facets) enumerates `F⁺(I)`, and the paper's
+//!   `|F(I)|` is twice its length. That factor two carries into [`Weight`].
+//! - Tracks and redirections (§"Facets for CSPs") are the assumption stack of a
+//!   [`Session`], which is also where Thm. 7 is put to work: asserting a facet
+//!   is guaranteed to leave the instance satisfiable, so [`Session::assert`]
+//!   needs no satisfiability check of its own.
+//!
+//! The three algorithms are [`compute_facets`] (Alg. 1 `ComputeFacets`),
+//! [`weigh_facets_together`] (Alg. 2 `WeightFacets`) and [`resolve_chain`]
+//! (Alg. 3 `IntervalMin`, run twice — once per endpoint).
+//!
+//! Four things here go beyond the paper, each flagged where it appears: bundled
+//! probing, phase-biased weighing, monotone chains as an incremental structure
+//! rather than a one-shot computation, and reporting partial answers under a
+//! time limit ([`Class::Undetermined`], [`Weight::Unknown`],
+//! [`ChainReport::certain_band`]) where the paper assumes a complete oracle.
+//! None of them changes *what* is reported — only how many probes it takes, or
+//! how an interrupted run degrades.
+//!
 //! # The identity that makes it cheap
 //!
 //! A literal `x` is *not cautious* under `A` exactly when `¬x` is brave, so
@@ -45,25 +87,26 @@
 //!
 //! # Bundled probing
 //!
-//! Resolving the one-sided candidates one probe at a time is not the only
-//! option. [`compute_facets_bundled`] instead assumes the *unseen* polarity of
-//! many candidates at once: if that bundle is satisfiable, the witness flips
-//! every candidate in it, confirming them all as facets in a single probe; if
-//! it is unsatisfiable, the solver's failed-assumption core points at the
-//! candidates responsible, and the engine splits on it to localize the forced
-//! ones. The classification it produces is identical to [`compute_facets`] —
-//! satisfiability does not depend on how the question is asked — so bundling is
-//! purely an accelerator: it tends to use far fewer probes when facets dominate
-//! the candidate set, at the cost of extra probes when many candidates are
-//! forced and the bundle has to be split apart. The core is only ever used to
-//! *guide* the split, never to decide a class: every forced verdict rests on a
-//! probe that proved the unseen polarity unreachable, so a non-minimal core
-//! (which CaDiCaL does not promise to avoid) can only cost probes, never
-//! correctness.
+//! *Beyond the paper.* Alg. 1 resolves the one-sided candidates one probe at a
+//! time. That is not the only option. [`compute_facets_bundled`] instead
+//! assumes the *unseen* polarity of many candidates at once: if that bundle is
+//! satisfiable, the witness flips every candidate in it, confirming them all as
+//! facets in a single probe; if it is unsatisfiable, the solver's
+//! failed-assumption core points at the candidates responsible, and the engine
+//! splits on it to localize the forced ones. The classification it produces is
+//! identical to [`compute_facets`] — satisfiability does not depend on how the
+//! question is asked — so bundling is purely an accelerator: it tends to use
+//! far fewer probes when facets dominate the candidate set, at the cost of
+//! extra probes when many candidates are forced and the bundle has to be split
+//! apart. The core is only ever used to *guide* the split, never to decide a
+//! class: every forced verdict rests on a probe that proved the unseen polarity
+//! unreachable, so a non-minimal core (which CaDiCaL does not promise to avoid)
+//! can only cost probes, never correctness.
 //!
 //! # Phase-biased weighing
 //!
-//! Bundling does not generalize to facet *weighing*. Weighing recomputes the
+//! *Beyond the paper.* Bundling does not generalize to facet *weighing*.
+//! Weighing recomputes the
 //! facet set once per facet, per polarity ([`weigh_facet`]), and the
 //! post-assertion set of a low-weight facet stays large — so a bundled
 //! recompute would fold its many unseen polarities into one probe that, on a
@@ -82,7 +125,40 @@
 //! recompute ([`recompute_facets`]) stays plain per-candidate, where the small,
 //! often-collapsing facet set leaves little to gain.
 //!
-//! # Monotone chains
+//! # Weighing by co-occurrence
+//!
+//! This is Alg. 2 `WeightFacets`, and the paper's reasoning for it applies
+//! verbatim: biasing the phases makes each recomputation cheaper, but there are
+//! still `2|F|` of them and they share nothing. The deeper observation is that
+//! a weight is a *pairwise* property: writing `compat(x, y)` for "`A ∪ {x, y}`
+//! is satisfiable", a candidate `c` survives the assertion of `ℓ` exactly when
+//! both `compat(ℓ, c)` and `compat(ℓ, ¬c)` hold, and is removed — forced to a
+//! single value — otherwise. So
+//!
+//! ```text
+//! weight(ℓ) = |{ c ∈ F : ¬compat(ℓ, c) or ¬compat(ℓ, ¬c) }|
+//! ```
+//!
+//! which is the paper's
+//! `ω(ℓ) = |F| − 2·|{ f' : compat(ℓ, f') ∧ compat(ℓ, ¬f') }|` counted over
+//! candidates rather than over literals, i.e. exactly half of it (see
+//! [`Weight`]).
+//!
+//! Weighing therefore reduces to deciding, for pairs of candidate literals,
+//! whether the two can hold together. [`weigh_facets_together`] keeps those
+//! decisions
+//! in one three-valued relation over the `2|F|` candidate literals instead of
+//! discarding them with each classifier. Because `compat` is symmetric, and
+//! because every satisfiable probe returns a complete assignment that witnesses
+//! one literal per candidate — a whole *clique* of compatible pairs, spread
+//! over every row it satisfies — the relation fills far faster than it is
+//! queried, and one relation yields every facet's weight in both polarities at
+//! once. On real models this cuts the probes weighing needs by three- to
+//! sevenfold; it is again a pure accelerator, reporting the same weights as
+//! [`weigh_facet`] whenever the probes run to completion. The submodule
+//! documentation has the details, and [`WeighMethod`] selects between them.
+//!
+//! # Monotone chains (the paper's interval facets)
 //!
 //! A *chain* lifts facet reasoning from a single Boolean to an integer
 //! quantity. Given a quantity `q` (for instance the violation measure of a soft
@@ -92,20 +168,41 @@
 //! reachable range of `q`. [`Chain`] names the quantity and [`resolve_chain`]
 //! recovers that band.
 //!
+//! This is the paper's *interval facet*, in the paper's terms: `q` is the
+//! reified cost variable `x^z_c` of a partially satisfiable soft constraint
+//! (Def. 12), `[vmin, vmax]` is its interval `[u, w]`, and the dichotomy of
+//! Lemma 13 — either `x^z_c` is cautiously fixed to one value, or it is a facet
+//! spanning `[u, w]` with `u < w` — is [`ChainReport::band`] being empty or
+//! not. Thm. 14 is what makes asserting a bound in that band safe, exactly as
+//! Thm. 7 does for a Boolean facet. Where the paper says *interval facet*,
+//! *cost variable* and `[u, w]`, this module says *chain*, *quantity* and
+//! *band*: the code names the mechanism (a monotone ladder of thresholds)
+//! rather than the object it classifies.
+//!
 //! Because the band is fixed by `vmin` and `vmax`, two binary searches — for
 //! the smallest reachable `q` and the largest — pin the whole classification in
 //! `O(log(ub - lb))` probes, reading `q`'s value from each witness to leap
-//! toward the answer. Nothing is materialised: each probe mints the
-//! order-encoding literal for its threshold `q <= t` on demand — the same bound
-//! literals the solver creates to bound its own objective in branch-and-bound —
-//! so a chain over a million-value domain costs a few dozen probes and no extra
-//! model. This is why a chain is an accelerator like bundled probing: the
+//! toward the answer. Those are the two halves of Alg. 3 `IntervalMin`: the
+//! search for `vmin` is the algorithm as printed, and the search for `vmax` is
+//! its mirror image, asserting `q >= mid` and raising the lower bracket to the
+//! witness value. Nothing is materialised: each probe mints the order-encoding
+//! literal for its threshold `q <= t` on demand — the same bound literals the
+//! solver creates to bound its own objective in branch-and-bound — so a chain
+//! over a million-value domain costs a few dozen probes and no extra model.
+//! This is why a chain is an accelerator like bundled probing: the
 //! classification is identical to probing every threshold independently, but
 //! reached in logarithmically many solves.
+//!
+//! *Beyond the paper*, a chain is re-resolved under every base a [`Session`]
+//! reaches rather than computed once, so an interval facet narrows as Boolean
+//! facets are asserted, and its bounds can themselves be asserted
+//! ([`Session::assert_chain`]) to navigate within the interval.
 
 mod session;
+mod weigh;
 
 pub use session::{OpStats, RemovalBreakdown, Session, SessionStats, StackEntry, Strategies};
+pub use weigh::weigh_facets_together;
 
 use crate::{
 	IntVal,
@@ -115,6 +212,10 @@ use crate::{
 
 /// A facet candidate: a fully reified Boolean view together with a
 /// human-readable label used when reporting the candidate to a user.
+///
+/// The view is the paper's decision variable `x^b_c` of a reified soft
+/// constraint `R_c` (§"Facets for CSPs"); the label and description carry the
+/// modeller's name for `R_c` through to the user interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Candidate {
 	/// A human-readable label for the candidate: the author-supplied name, or a
@@ -128,6 +229,12 @@ pub struct Candidate {
 }
 
 /// The classification of a [`Candidate`] under a set of base assumptions.
+///
+/// The first three variants are the paper's classes (Def. 4, and the
+/// `Facet`/`ForcedTrue`/`ForcedFalse` outcome of Alg. 1): a candidate in
+/// `BC(I) \ CC(I)` is a facet, one in `CC(I)` is forced true, and one whose
+/// negation is in `CC(I)` is forced false. [`Class::Undetermined`] is beyond
+/// the paper, which assumes a complete oracle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
 	/// Both polarities are reachable: the candidate is a facet.
@@ -167,6 +274,8 @@ pub struct FacetReport {
 	/// deterministic, so it is the right statistic for comparing resolution
 	/// strategies. It says nothing about how *hard* each probe was — see the
 	/// module documentation on why a probe-count model is not a runtime model.
+	/// This is the quantity the paper's algorithms count as their cost, and the
+	/// one its scaling experiments report.
 	pub probes: usize,
 }
 
@@ -221,6 +330,24 @@ pub enum Strategy {
 	Bundled,
 }
 
+/// How a whole set of facet weights is computed.
+///
+/// Both methods report the *same* weights whenever every probe runs to
+/// completion — like [`Strategy`] they are an accelerator choice, not a
+/// semantic one — and they differ only in how many probes that takes and, under
+/// a time limit, in which weights come back [`Weight::Unknown`]. Selected per
+/// session through [`Strategies`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WeighMethod {
+	/// Weigh each facet on its own, by recomputing the facet set under the
+	/// asserted literal and counting what is left ([`weigh_facet`]). Two
+	/// independent recomputations per facet, sharing nothing.
+	Recompute,
+	/// Weigh every facet from one shared co-occurrence matrix
+	/// ([`weigh_facets_together`]); see the module documentation.
+	CoOccurrence,
+}
+
 /// Per-candidate bookkeeping during a classification pass.
 #[derive(Clone, Copy, Default)]
 struct Tracking {
@@ -245,6 +372,14 @@ struct Tracking {
 /// `|facets(A)| − |facets(A ∪ {f})|`: a high weight means asserting `f`
 /// collapses many remaining choices at once, while a weight of one means it
 /// removes only `f` itself. Produced by [`weigh_facets`].
+///
+/// This is the paper's facet-counting weight `ω_{#F}` (Def. 9 and Def. 10) with
+/// one convention difference: the paper's `#F(I^δ) = |F(I^δ)|` counts facet
+/// *literals*, both polarities of every facet, whereas [`facets`] counts
+/// candidates. So `ω_{#F}(f) = 2 · Weight::Exact(_)`, and the lower bound of
+/// one here is the paper's lower bound of two.
+///
+/// [`facets`]: FacetReport::facets
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Weight {
 	/// Asserting the facet removes exactly this many facets. Always at least
@@ -296,9 +431,17 @@ impl Tracking {
 /// Classify `candidates` under the base assumptions `base`, probing every
 /// candidate as needed (full computation).
 ///
+/// This is Alg. 1 `ComputeFacets`: an initial feasibility solve, then a loop
+/// that picks an unclassified candidate's unseen polarity, probes it, and
+/// either classifies the candidate as forced (unsatisfiable) or as a facet and
+/// harvests the witness (satisfiable). The harvesting is what the paper's
+/// `Harvest` does; the loop itself is `Classifier::run`, shared with the
+/// strategy-selecting entry points below.
+///
 /// The candidates should be fully reified Boolean views (see the module
 /// documentation); the `base` literals are the currently asserted facets, if
-/// any. Indices in the returned [`FacetReport`] are positions in `candidates`.
+/// any — the paper's track `δ`, held as solver assumptions. Indices in the
+/// returned [`FacetReport`] are positions in `candidates`.
 ///
 /// ```
 /// # extern crate huub;
@@ -342,6 +485,9 @@ pub fn compute_facets(
 /// the unseen polarity of many candidates at once, confirm a satisfiable bundle
 /// as facets in a single probe, and split on the unsatisfiable core to localize
 /// the forced ones (see the module documentation).
+///
+/// Beyond the paper: Alg. 1 probes one candidate at a time, and this is a
+/// result-identical accelerator over it.
 ///
 /// The returned [`FacetReport`] is identical to [`compute_facets`]'s whenever
 /// every probe runs to completion; bundling only changes how many probes that
@@ -441,6 +587,11 @@ pub fn compute_facets_with(
 /// Recompute the facets after asserting a facet, reusing a cached `parent`
 /// report computed under the previous base.
 ///
+/// This is one navigation step: the paper extends the track `δ` to
+/// `⟨δ, f⟩` (§"Facets for CSPs") and, by Thm. 7, `I^{⟨δ,f⟩}` stays satisfiable,
+/// so the step cannot dead-end and needs no separate feasibility check. What it
+/// does need is the facets of the new instance, which is what this computes.
+///
 /// By monotonicity only the parent's facets can still be facets under the
 /// tighter `base`, so only those are re-probed; every other candidate keeps the
 /// class it had in `parent`. When every probe runs to completion the result is
@@ -510,6 +661,13 @@ fn recompute_with(
 
 /// Weigh every facet in `report`: for each facet `f`, compute how many facets
 /// asserting `f` would remove, `|facets(A)| − |facets(A ∪ {f})|`.
+///
+/// This is the naive implementation the paper starts from before Alg. 2: assert
+/// `f` and recompute the facet set, once per facet, for `O(|F(I)|)` solver
+/// calls per weight. [`weigh_facets_together`] computes the same weights from
+/// one shared co-occurrence relation and is what a [`Session`] uses by default;
+/// this path is kept as the baseline the evaluation measures against (and for
+/// weighing a single facet, where there is nothing to share).
 ///
 /// Where [`compute_facets`] reports *how much* freedom remains, a weight
 /// reports *how much* asserting a particular facet would spend — the design's
@@ -726,6 +884,11 @@ fn weight_of(parent: &FacetReport, child: &FacetReport) -> Weight {
 /// The threshold encoding of an integer quantity `q`, explored by probing the
 /// bounds `q <= t` directly.
 ///
+/// This is how the paper's *interval facets* are represented: `q` is the
+/// reified cost variable `x^z_c` of a partially satisfiable soft constraint
+/// (Def. 12), and the band [`resolve_chain`] reports is its interval `[u, w]`
+/// (Lemma 13). See the module documentation for the full terminology bridge.
+///
 /// A chain turns one integer quantity — e.g. the violation measure of a soft
 /// constraint, where `0` means satisfied, or an objective in a near-optimal
 /// band — into the ladder of thresholds `q <= t`. Each threshold is a facet
@@ -765,6 +928,10 @@ pub struct Chain {
 /// inclusive interval of threshold values whose rungs are facets — is
 /// `[vmin, vmax - 1]`, and is empty exactly when `q` is determined
 /// (`vmin == vmax`).
+///
+/// Those two outcomes are the two cases of the paper's Lemma 13: an empty band
+/// is case (i), `x^z_c` cautiously fixed to a single value, and a non-empty one
+/// is case (ii), an interval facet over `[u, w] = [vmin, vmax]` with `u < w`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ChainReport {
@@ -874,6 +1041,16 @@ fn chain_probe(
 /// in `O(log(ub - lb))` probes. Each probe mints the order-encoding literal for
 /// its threshold `q <= t` on demand (nothing is pre-materialised) and reads
 /// `q`'s value from the witness to leap toward the answer.
+///
+/// The `vmin` search is Alg. 3 `IntervalMin` line for line — including the
+/// `hi ← r(x^z_c)` jump to the witness value, which is the harvesting of Alg. 1
+/// applied to an integer quantity — and the `vmax` search is the mirror image
+/// the paper describes right after it, asserting `q >= mid` and raising the
+/// lower bracket to the witness. The paper additionally suggests seeding the
+/// searches with values harvested by a preceding run of Alg. 1; that
+/// cross-harvesting is *not* implemented — each resolution starts from its own
+/// feasibility probe, which yields one value of `q` for free and is the
+/// `hi ← r(x^z_c)` initialisation of Alg. 3.
 ///
 /// `base` is the currently asserted literals, if any. An interrupted probe
 /// surfaces as [`ChainReport::interrupted`] with no range or band, rather than
@@ -1021,6 +1198,45 @@ pub fn resolve_chain(slv: &mut Solver, chain: &Chain, base: &[View<bool>]) -> Ch
 	}
 }
 
+/// Run one oracle probe over `base` plus the given `tests` and read its result
+/// in place.
+///
+/// On success the witnessed value of *every* candidate is returned — the
+/// complete polarity vector the solution induces, in candidate order — and on
+/// unsatisfiability the per-test failed-assumption core (aligned with `tests`).
+/// The solution and the checker are only valid inside their callbacks, so both
+/// are collected there.
+///
+/// This is the module's single oracle entry point for Boolean candidates:
+/// [`Classifier::probe`] adds per-classification probe counting on top of it,
+/// and the co-occurrence weigher ([`weigh_facets_together`]) reuses it to
+/// harvest the same witnesses into its shared matrix.
+fn probe_assuming(
+	slv: &mut Solver,
+	candidates: &[Candidate],
+	base: &[View<bool>],
+	tests: &[View<bool>],
+) -> Probe {
+	let mut witness = None;
+	let mut core = None;
+	let status = slv.solve_assuming(
+		base.iter().copied().chain(tests.iter().copied()),
+		|sol| witness = Some(candidates.iter().map(|c| c.view.val(sol)).collect()),
+		|chk| core = Some(tests.iter().map(|&t| chk.fail(t)).collect()),
+	);
+	match status {
+		Status::Satisfied => {
+			Probe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
+		}
+		Status::Unsatisfiable => {
+			Probe::Unsat(core.expect("an unsatisfiable probe must invoke the failure callback"))
+		}
+		// `solve_assuming` only ever yields the three states above, but folding
+		// `Complete` into `Unknown` keeps the match total and conservative.
+		Status::Unknown | Status::Complete => Probe::Unknown,
+	}
+}
+
 impl<'a> Classifier<'a> {
 	/// Build a classifier over `candidates` under `base`, with default
 	/// bookkeeping for every candidate and no probes performed yet.
@@ -1067,36 +1283,11 @@ impl<'a> Classifier<'a> {
 		self.track[i].forced = Some(self.track[i].seen_true);
 	}
 
-	/// Run one probe over `base` plus the given `tests`, counting it and
-	/// reading the result in place. On success the witnessed value of every
-	/// candidate is returned; on unsatisfiability the per-test
-	/// failed-assumption core (aligned with `tests`) is returned. The witness
-	/// and core are only valid inside the callbacks, so both are collected
-	/// there.
+	/// Run one [`probe_assuming`] over this classifier's base plus the given
+	/// `tests`, counting it against this classification.
 	fn probe(&mut self, tests: &[View<bool>]) -> Probe {
 		self.probes += 1;
-		// Copy the shared references out of `self` so the callbacks capture them
-		// rather than `self`, leaving `self.slv` free to be borrowed mutably.
-		let candidates = self.candidates;
-		let base = self.base;
-		let mut witness = None;
-		let mut core = None;
-		let status = self.slv.solve_assuming(
-			base.iter().copied().chain(tests.iter().copied()),
-			|sol| witness = Some(candidates.iter().map(|c| c.view.val(sol)).collect()),
-			|chk| core = Some(tests.iter().map(|&t| chk.fail(t)).collect()),
-		);
-		match status {
-			Status::Satisfied => {
-				Probe::Sat(witness.expect("a satisfied probe must invoke the solution callback"))
-			}
-			Status::Unsatisfiable => {
-				Probe::Unsat(core.expect("an unsatisfiable probe must invoke the failure callback"))
-			}
-			// `solve_assuming` only ever yields the three states above, but folding
-			// `Complete` into `Unknown` keeps the match total and conservative.
-			Status::Unknown | Status::Complete => Probe::Unknown,
-		}
+		probe_assuming(self.slv, self.candidates, self.base, tests)
 	}
 
 	/// Record the witnessed value of every actively probed, not-yet-forced
@@ -1318,7 +1509,8 @@ mod tests {
 		facet::{
 			Candidate, Chain, ChainReport, Class, Classifier, FacetReport, Mode, Strategy, Weight,
 			compute_facets, compute_facets_bundled, recompute_facets, recompute_with,
-			resolve_chain, weigh_facet, weigh_facets, weight_of,
+			resolve_chain, weigh_facet, weigh_facet_probed, weigh_facets, weigh_facets_together,
+			weight_of,
 		},
 		model::{Model, view::View as ModelView},
 		solver::{BoolView, IntLitMeaning, Solver, Status, TerminationSignal, View},
@@ -1398,6 +1590,53 @@ mod tests {
 				(i, Weight::Exact(report.facets.len() - child.facets.len()))
 			})
 			.collect()
+	}
+
+	/// Cross-check every weigher on one model: the shared co-occurrence
+	/// relation ([`weigh_facets_together`]) must report exactly the weights the
+	/// per-facet recomputation ([`weigh_facets`]) does, and both must equal the
+	/// brute-force reference — in both polarities. This is what makes the
+	/// method a pure accelerator, like [`check_strategies_agree`] for the
+	/// classification strategies.
+	fn check_weighers_agree(
+		slv: &mut Solver,
+		candidates: &[Candidate],
+		base: &[View<bool>],
+		what: &str,
+	) {
+		let report = compute_facets(slv, candidates, base);
+		let reference_true = brute_force_weights(slv, candidates, base, &report, true);
+		let reference_false = brute_force_weights(slv, candidates, base, &report, false);
+		assert_eq!(
+			weigh_facets(slv, candidates, base, &report, true),
+			reference_true,
+			"recomputed weights, asserting true: {what}"
+		);
+		assert_eq!(
+			weigh_facets(slv, candidates, base, &report, false),
+			reference_false,
+			"recomputed weights, asserting false: {what}"
+		);
+
+		// Both polarities of every facet, in `report.facets` order.
+		let expected: Vec<(usize, Weight, Weight)> = reference_true
+			.iter()
+			.zip(&reference_false)
+			.map(|(&(i, assert_true), &(j, assert_false))| {
+				assert_eq!(i, j, "the references must agree on the facet order");
+				(i, assert_true, assert_false)
+			})
+			.collect();
+		let (together, _) = weigh_facets_together(slv, candidates, base, &report, &[]);
+		assert_eq!(together, expected, "co-occurrence weights: {what}");
+
+		// Weighing a subset must give those facets the same weights, in the
+		// order asked for.
+		if let Some(&last) = report.facets.last() {
+			let (subset, _) = weigh_facets_together(slv, candidates, base, &report, &[last]);
+			let expected_last: Vec<_> = expected.iter().copied().filter(|e| e.0 == last).collect();
+			assert_eq!(subset, expected_last, "co-occurrence subset: {what}");
+		}
 	}
 
 	/// A free Boolean decision is a facet, while a clause `x ∨ y ∨ z` still
@@ -2155,6 +2394,304 @@ mod tests {
 					maybe, clean,
 					"an interrupted weight, if reported at all, must be the true weight"
 				),
+			}
+		}
+	}
+
+	/// Along `a -> b -> c` the weights fall 3, 2, 1 asserting true and rise
+	/// 1, 2, 3 asserting false — the sharpest asymmetry in the suite, and the
+	/// shape the recompute weigher is pinned on.
+	#[test]
+	fn weighers_agree_on_an_implication_chain() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+		check_weighers_agree(&mut slv, &candidates, &[], "implication chain");
+	}
+
+	/// Under an exactly-one constraint asserting any member collapses the whole
+	/// set, so every row is all-incompatible; asserting one false removes only
+	/// itself. The two extremes of the weight range in one model.
+	#[test]
+	fn weighers_agree_on_exactly_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![a.into(), b.into(), c.into()]))
+			.post()
+			.unwrap();
+		for (p, q) in [(a, b), (a, c), (b, c)] {
+			prb.proposition(Formula::Or(vec![(!p).into(), (!q).into()]))
+				.post()
+				.unwrap();
+		}
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+		check_weighers_agree(&mut slv, &candidates, &[], "exactly one");
+	}
+
+	/// The relation is built under the base the report was computed with, so a
+	/// non-empty base must narrow it exactly as it narrows the recomputation.
+	#[test]
+	fn weighers_agree_under_a_non_empty_base() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let cv = map.get(&mut slv, c);
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(cv, "c"),
+		];
+		check_weighers_agree(&mut slv, &candidates, &[cv], "non-empty base");
+	}
+
+	/// Candidates that are exact negations of each other occupy two matrix
+	/// positions whose literals coincide, so a witness folds the same literal
+	/// into both. Each must still count the other as removed.
+	#[test]
+	fn weighers_agree_on_polarity_symmetric_candidates() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let xv = map.get(&mut slv, x);
+		let candidates = [
+			candidate(xv, "x"),
+			candidate(!xv, "not_x"),
+			candidate(map.get(&mut slv, y), "y"),
+		];
+		check_weighers_agree(&mut slv, &candidates, &[], "polarity-symmetric candidates");
+	}
+
+	/// The same view listed twice must be counted twice: the weight ranges over
+	/// facet *positions*, not over distinct literals, so a duplicated candidate
+	/// adds one to every weight that removes it.
+	#[test]
+	fn weighers_agree_on_duplicate_candidate_views() {
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![x.into(), y.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let xv = map.get(&mut slv, x);
+		let candidates = [
+			candidate(xv, "x"),
+			candidate(xv, "x_again"),
+			candidate(map.get(&mut slv, y), "y"),
+		];
+		check_weighers_agree(&mut slv, &candidates, &[], "duplicate candidate views");
+	}
+
+	/// Two exactly-one groups, a free Boolean and a cross-group implication:
+	/// rows that collapse entirely, rows that remove only themselves, and rows
+	/// that partially overlap, all in one relation.
+	#[test]
+	fn weighers_agree_on_a_composite_model() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		let free = prb.new_bool_decision();
+		for group in [[a, b, c], [d, e, f]] {
+			prb.proposition(Formula::Or(group.iter().map(|&v| v.into()).collect()))
+				.post()
+				.unwrap();
+			for i in 0..group.len() {
+				for j in (i + 1)..group.len() {
+					prb.proposition(Formula::Or(vec![(!group[i]).into(), (!group[j]).into()]))
+						.post()
+						.unwrap();
+				}
+			}
+		}
+		prb.proposition(Formula::Or(vec![(!a).into(), d.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates: Vec<_> = [
+			("a", a),
+			("b", b),
+			("c", c),
+			("d", d),
+			("e", e),
+			("f", f),
+			("free", free),
+		]
+		.into_iter()
+		.map(|(label, view)| candidate(map.get(&mut slv, view), label))
+		.collect();
+		check_weighers_agree(&mut slv, &candidates, &[], "composite model");
+	}
+
+	/// Randomised cross-check: on small random models every weigher must agree,
+	/// in both polarities. Deterministic (a fixed-seed linear congruential
+	/// generator) so a failure is reproducible.
+	#[test]
+	fn weighers_agree_on_random_models() {
+		let mut seed: u64 = 0x5eed_1234_9876_abcd;
+		let mut next = move || {
+			seed = seed
+				.wrapping_mul(6_364_136_223_846_793_005)
+				.wrapping_add(1_442_695_040_888_963_407);
+			seed >> 33
+		};
+		for round in 0..40 {
+			let vars = 3 + (next() % 3) as usize;
+			let mut prb = Model::default();
+			let decisions: Vec<_> = (0..vars).map(|_| prb.new_bool_decision()).collect();
+			// A handful of random clauses of width two or three.
+			for _ in 0..(2 + next() % 4) {
+				let width = 2 + (next() % 2) as usize;
+				let literals: Vec<_> = (0..width)
+					.map(|_| {
+						let v = decisions[(next() as usize) % vars];
+						if next() % 2 == 0 {
+							v.into()
+						} else {
+							(!v).into()
+						}
+					})
+					.collect();
+				prb.proposition(Formula::Or(literals)).post().unwrap();
+			}
+			let Ok((mut slv, map)): Result<(Solver, _), _> = prb.lower().to_solver() else {
+				continue; // The model simplified to unsatisfiable.
+			};
+			let candidates: Vec<_> = decisions
+				.iter()
+				.enumerate()
+				.map(|(i, &v)| candidate(map.get(&mut slv, v), &format!("x{i}")))
+				.collect();
+			if !compute_facets(&mut slv, &candidates, &[]).feasible {
+				continue;
+			}
+			check_weighers_agree(&mut slv, &candidates, &[], &format!("random model {round}"));
+		}
+	}
+
+	/// Sharing one relation is what saves the probes: on independent Booleans
+	/// every weight is one, and a single witness per polarity settles every row
+	/// — where the per-facet recomputation pays a feasibility probe for each of
+	/// the `2|F|` rows on its own. Separate solvers so learned clauses do not
+	/// skew the counts.
+	#[test]
+	fn co_occurrence_weighing_uses_fewer_probes() {
+		let build = || {
+			let mut prb = Model::default();
+			let decisions: Vec<_> = (0..6).map(|_| prb.new_bool_decision()).collect();
+			let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+			let candidates: Vec<_> = decisions
+				.iter()
+				.enumerate()
+				.map(|(i, &v)| candidate(map.get(&mut slv, v), &format!("x{i}")))
+				.collect();
+			(slv, candidates)
+		};
+
+		let (mut slv, candidates) = build();
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		let (together, shared_probes) =
+			weigh_facets_together(&mut slv, &candidates, &[], &report, &[]);
+
+		let (mut slv, candidates) = build();
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		let mut separate_probes = 0;
+		for &i in &report.facets {
+			for value in [true, false] {
+				separate_probes +=
+					weigh_facet_probed(&mut slv, &candidates, &[], &report, i, value).1;
+			}
+		}
+
+		assert!(
+			together
+				.iter()
+				.all(|&(_, t, f)| t == Weight::Exact(1) && f == Weight::Exact(1))
+		);
+		assert!(
+			shared_probes < separate_probes,
+			"sharing the relation must cost fewer probes: {shared_probes} vs {separate_probes}"
+		);
+	}
+
+	/// Interruption is honest but never wrong for the shared relation too:
+	/// compatibility and incompatibility are permanent facts about the base, so
+	/// a weight read off resolved cells is the weight a clean run would report,
+	/// however many probes were cut short. Mirrors
+	/// [`interrupted_weighing_is_never_wrong`] for the recompute weigher.
+	#[test]
+	fn interrupted_co_occurrence_weighing_is_never_wrong() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.proposition(Formula::Or(vec![(!a).into(), b.into()]))
+			.post()
+			.unwrap();
+		prb.proposition(Formula::Or(vec![(!b).into(), c.into()]))
+			.post()
+			.unwrap();
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let candidates = [
+			candidate(map.get(&mut slv, a), "a"),
+			candidate(map.get(&mut slv, b), "b"),
+			candidate(map.get(&mut slv, c), "c"),
+		];
+
+		let report = compute_facets(&mut slv, &candidates, &[]);
+		let (truth, _) = weigh_facets_together(&mut slv, &candidates, &[], &report, &[]);
+
+		slv.set_terminate_callback(Some(|| TerminationSignal::Terminate));
+		let (interrupted, _) = weigh_facets_together(&mut slv, &candidates, &[], &report, &[]);
+
+		assert_eq!(interrupted.len(), truth.len());
+		for (&(i, clean_true, clean_false), &(j, maybe_true, maybe_false)) in
+			truth.iter().zip(&interrupted)
+		{
+			assert_eq!(i, j);
+			for (clean, maybe) in [(clean_true, maybe_true), (clean_false, maybe_false)] {
+				match maybe {
+					Weight::Unknown => {}
+					Weight::Exact(_) => assert_eq!(
+						maybe, clean,
+						"an interrupted weight, if reported at all, must be the true weight"
+					),
+				}
 			}
 		}
 	}

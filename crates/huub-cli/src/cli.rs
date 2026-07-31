@@ -16,7 +16,7 @@ use clap::{
 	builder::{BoolishValueParser, StyledStr, styling::Styles},
 };
 use huub::{
-	facet::{Strategies, Strategy},
+	facet::{Strategies, Strategy, WeighMethod},
 	lower::{Lowerer, ReduceType},
 };
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -250,6 +250,25 @@ impl From<CliFacetStrategy> for Strategy {
 	}
 }
 
+/// Facet weighing methods exposed through the CLI, mirroring [`WeighMethod`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliWeighMethod {
+	/// Weigh each facet on its own, recomputing the facet set under it.
+	Recompute,
+	/// Weigh every facet from one shared co-occurrence relation, so a probe
+	/// answered for one facet counts for all of them.
+	CoOccurrence,
+}
+
+impl From<CliWeighMethod> for WeighMethod {
+	fn from(value: CliWeighMethod) -> Self {
+		match value {
+			CliWeighMethod::Recompute => WeighMethod::Recompute,
+			CliWeighMethod::CoOccurrence => WeighMethod::CoOccurrence,
+		}
+	}
+}
+
 impl FacetArgs {
 	/// The strategy each session operation should use: the default for every
 	/// operation the caller did not override.
@@ -259,6 +278,7 @@ impl FacetArgs {
 			init: self.strategy.map_or(default.init, Into::into),
 			step: self.step_strategy.map_or(default.step, Into::into),
 			weigh: self.weigh_strategy.map_or(default.weigh, Into::into),
+			weigh_method: self.weigh_method.map_or(default.weigh_method, Into::into),
 		}
 	}
 }
@@ -378,9 +398,18 @@ pub(crate) struct FacetArgs {
 	#[arg(long, value_enum, value_name = "strategy")]
 	pub(crate) step_strategy: Option<CliFacetStrategy>,
 	/// Resolve each weighing recomputation with this strategy instead of the
-	/// default (“phased”). See `--strategy`.
+	/// default (“phased”). See `--strategy`. Only consulted by
+	/// `--weigh-method recompute`.
 	#[arg(long, value_enum, value_name = "strategy")]
 	pub(crate) weigh_strategy: Option<CliFacetStrategy>,
+	/// Derive the weights with this method instead of the default
+	/// (“co-occurrence”).
+	///
+	/// Both methods report the same weights; they differ only in how many
+	/// probes it takes. This is a measurement knob — use it with `--statistics`
+	/// to quantify what the shared co-occurrence relation saves.
+	#[arg(long, value_enum, value_name = "method")]
+	pub(crate) weigh_method: Option<CliWeighMethod>,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, default_value_t = Lowerer::DEFAULT_INT_EAGER_LIMIT)]
 	pub(crate) int_eager_limit: usize,

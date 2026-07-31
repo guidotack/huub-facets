@@ -10,6 +10,33 @@
 //! [`facet`](crate::facet) module; this type only sequences them and validates
 //! the assertions a caller is allowed to make.
 //!
+//! # Relation to the paper
+//!
+//! The assumption stack is the *track* `δ = ⟨f_1, …, f_m⟩` of *Faceted
+//! Navigation for Constraint Programming* (§"Facets for CSPs"), and the
+//! instance it induces, `I^δ = I ∪ n(f_1) ∪ … ∪ n(f_m)`, is the model under
+//! those assumptions. The correspondence runs through the whole type:
+//!
+//! - [`Session::assert`] and [`Session::assert_chain`] are navigation steps,
+//!   extending `δ` to `⟨δ, f⟩`. Both refuse anything that is not a current
+//!   facet, so by Thm. 7 (Thm. 14 for a chain bound) the new instance is
+//!   satisfiable without a check: the stack only ever holds a *safe* track, one
+//!   of the paper's `Δ_s^I`.
+//! - [`Session::withdraw`] takes one step back along `δ`, and
+//!   [`Session::reset`] returns to the empty track `ε`. A *redirection* — one
+//!   of the paper's `R(δ, f)`, dropping earlier steps to make an unavailable
+//!   facet available again — is a caller-level sequence of withdrawals; the
+//!   session provides the primitive, not the search for which steps to undo.
+//!   Both are cache pops that cost no solving, which is what makes revising a
+//!   decision cheap.
+//! - [`Session::weigh`] computes the facet-counting weight `ω_{#F}` (Def. 9,
+//!   Def. 10) of the available facets under the current `δ`, in the
+//!   candidate-counted convention of [`Weight`](super::Weight).
+//!
+//! The report cache is what keeps a step incremental: `reports[d]` holds the
+//! facets of `I^δ` for the first `d` steps of `δ`, so a step re-probes only the
+//! previous facet set (monotonicity) and a withdrawal re-probes nothing.
+//!
 //! The session deliberately carries *no* presentation state — no output stream,
 //! no FlatZinc instance, no value formatting. A front-end pairs a `Session`
 //! with whatever rendering context it needs (a terminal writer, a JSON
@@ -20,8 +47,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-	Candidate, Chain, ChainReport, Class, FacetReport, Strategy, Weight, compute_facets_with,
-	recompute_facets_with, resolve_chain, weigh_facet_probed_with,
+	Candidate, Chain, ChainReport, Class, FacetReport, Strategy, WeighMethod, Weight,
+	compute_facets_with, recompute_facets_with, resolve_chain, weigh_facet_probed_with,
+	weigh_facets_together,
 };
 use crate::{
 	IntVal,
@@ -168,8 +196,15 @@ pub struct Strategies {
 	pub step: Strategy,
 	/// Each weighing recomputation. A low-weight facet leaves a large child
 	/// set, which phase biasing settles in far fewer probes while keeping every
-	/// probe a cheap single-assumption solve.
+	/// probe a cheap single-assumption solve. Only consulted by
+	/// [`WeighMethod::Recompute`]; the co-occurrence weigher does its own
+	/// phase biasing.
 	pub weigh: Strategy,
+	/// How [`Session::weigh`] derives a whole set of weights. The default
+	/// shares one co-occurrence relation across every facet and both
+	/// polarities, which needs far fewer probes than weighing each facet on its
+	/// own.
+	pub weigh_method: WeighMethod,
 }
 
 impl Default for Strategies {
@@ -178,6 +213,7 @@ impl Default for Strategies {
 			init: Strategy::Bundled,
 			step: Strategy::PerCandidate,
 			weigh: Strategy::PhasedPerCandidate,
+			weigh_method: WeighMethod::CoOccurrence,
 		}
 	}
 }
@@ -548,29 +584,35 @@ impl Session {
 		};
 		let candidates = &self.candidates;
 		let strategy = self.strategies.weigh;
+		let method = self.strategies.weigh_method;
 		let (weights, stats) = measure(
 			&mut self.solver,
 			|out: &(Vec<(usize, Weight, Weight)>, usize)| out.1,
-			|slv| {
-				let mut probes = 0;
-				let weights = targets
-					.iter()
-					.map(|&index| {
-						debug_assert!(
-							report.facets.contains(&index),
-							"weigh requires a current facet"
-						);
-						let (assert_true, p_true) = weigh_facet_probed_with(
-							slv, candidates, &base, &report, index, true, strategy,
-						);
-						let (assert_false, p_false) = weigh_facet_probed_with(
-							slv, candidates, &base, &report, index, false, strategy,
-						);
-						probes += p_true + p_false;
-						(index, assert_true, assert_false)
-					})
-					.collect();
-				(weights, probes)
+			|slv| match method {
+				WeighMethod::CoOccurrence => {
+					weigh_facets_together(slv, candidates, &base, &report, &targets)
+				}
+				WeighMethod::Recompute => {
+					let mut probes = 0;
+					let weights = targets
+						.iter()
+						.map(|&index| {
+							debug_assert!(
+								report.facets.contains(&index),
+								"weigh requires a current facet"
+							);
+							let (assert_true, p_true) = weigh_facet_probed_with(
+								slv, candidates, &base, &report, index, true, strategy,
+							);
+							let (assert_false, p_false) = weigh_facet_probed_with(
+								slv, candidates, &base, &report, index, false, strategy,
+							);
+							probes += p_true + p_false;
+							(index, assert_true, assert_false)
+						})
+						.collect();
+					(weights, probes)
+				}
 			},
 		);
 		self.stats.last_weigh = stats;
@@ -598,7 +640,7 @@ mod tests {
 
 	use super::{Session, StackEntry, Strategies};
 	use crate::{
-		facet::{Candidate, Chain, Strategy, Weight},
+		facet::{Candidate, Chain, Strategy, WeighMethod, Weight},
 		model::Model,
 		solver::{Solver, Status, Valuation, View},
 	};
@@ -659,6 +701,7 @@ mod tests {
 			init: Strategy::PerCandidate,
 			step: Strategy::PerCandidate,
 			weigh: Strategy::PerCandidate,
+			weigh_method: WeighMethod::Recompute,
 		};
 		let mut per_candidate = exactly_one_session_with(plain);
 
