@@ -16,6 +16,12 @@
     const dispatch = createEventDispatcher();
 
     export let files = [];
+    // Single-solution mode: each new solution replaces the previous one, and a
+    // caption replaces the solution slider. Used by the facet explorer, where
+    // a solution is an example of the current state rather than a step in a
+    // search.
+    export let single = false;
+    export let caption = '';
 
     let prevFollowLatest = true;
     let followLatest = true;
@@ -123,10 +129,11 @@
                 time,
                 data: solution[key],
             };
-            vis.solutions.push(payload);
+            if (single) vis.solutions = [payload];
+            else vis.solutions.push(payload);
             sendMessage({ event: 'solution', payload }, vis);
         }
-        numSolutions++;
+        numSolutions = single ? 1 : numSolutions + 1;
     }
 
     export function status(status, time) {
@@ -293,7 +300,11 @@
 <svelte:window on:message={onMessage} />
 
 <div class="stack">
-    {#if numSolutions > 0}
+    {#if single}
+        {#if numSolutions > 0}
+            <div class="top caption"><slot name="caption">{caption}</slot></div>
+        {/if}
+    {:else if numSolutions > 0}
         <div class="top">
             <div class="solution-label"><span>Solution:</span></div>
             <div>
@@ -362,6 +373,12 @@
         display: flex;
         padding: 0.5rem;
         border-bottom: solid 1px var(--bulma-border);
+    }
+
+    .top.caption {
+        align-items: center;
+        gap: 0.75rem;
+        font-size: 0.9rem;
     }
 
     .top > .field {

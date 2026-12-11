@@ -202,6 +202,9 @@
         busy: false,
         message: null,
         ozn: null,
+        // The example solution currently shown: the value of every candidate
+        // (`facetValues`) and chain quantity (`chainValues`) in it.
+        witness: null,
     };
 
     let facetPanel;
@@ -213,6 +216,8 @@
     let output = [];
     let visualisation;
     let hasVisualisation = false;
+    // How many assumptions the example solution shown satisfies (its caption).
+    let witnessAssumptions = 0;
     let activeTab = 'output'; // the Output/Visualisation column: 'output' | 'visualisation'
     // The tab the user picked explicitly for the current project, if any. A
     // model with a visualisation opens on it unless the user chose Output.
@@ -280,6 +285,7 @@
         app.baseForced = [];
         app.descriptions = new Map();
         app.ozn = null;
+        app.witness = null;
         if (visualisation) visualisation.reset();
         hasVisualisation = false;
         activeTab = 'output';
@@ -417,6 +423,8 @@
             (m) => m.type !== 'solution' && m.type !== 'status',
         );
         if (!res || !res.feasible || !res.fzn) {
+            app.witness = null;
+            refreshPanel();
             run.output.push({ type: 'status', status: 'UNSATISFIABLE' });
             if (hasVisualisation && visualisation) {
                 visualisation.status('UNSATISFIABLE');
@@ -424,6 +432,12 @@
             output = output;
             return;
         }
+        app.witness = {
+            facetValues: res.facetValues,
+            chainValues: res.chainValues,
+        };
+        witnessAssumptions = app.stack.length;
+        refreshPanel();
         const rendered = await MiniZinc.render({
             ozn: app.ozn,
             solution: res.fzn,
@@ -678,8 +692,18 @@
                                 <Visualisation
                                     bind:this={visualisation}
                                     {files}
+                                    single={true}
                                     on:solve={visReSolve}
-                                />
+                                >
+                                    <span slot="caption">
+                                        <strong>Example solution</strong>
+                                        <span class="witness-note">
+                                            {witnessAssumptions === 0
+                                                ? '— one of the solutions of the model'
+                                                : `— one of the solutions satisfying your ${witnessAssumptions} assumption${witnessAssumptions === 1 ? '' : 's'}`}
+                                        </span>
+                                    </span>
+                                </Visualisation>
                             </div>
                         </div>
                     </div>
@@ -730,6 +754,9 @@
 </div>
 
 <style>
+    .witness-note {
+        color: #6b7280;
+    }
     .mzn-playground,
     .mzn-playground-wrapper {
         height: 100%;

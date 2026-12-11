@@ -398,7 +398,18 @@ fn weights_json(session: &mut WasmSession, which: &[usize]) -> Json {
 /// A representative solution under the current assumptions: an object mapping
 /// each output variable or array to its value(s). Returns `{"feasible": false}`
 /// when unsatisfiable or `{"error": …}` when interrupted.
+///
+/// Alongside the outputs, `"facetValues"` gives the value of every candidate in
+/// the solution (in candidate order) and `"chainValues"` the value of every
+/// chain's quantity (in chain order), so a front-end can show which way the
+/// solution resolves each open facet.
 fn solution_json(session: &mut WasmSession) -> Json {
+	// Copy the views to evaluate out of the session, so the solution callback
+	// can read them while the solver is borrowed mutably for the solve.
+	let candidate_views: Vec<_> = session.inner.candidates().iter().map(|c| c.view).collect();
+	let chain_views: Vec<_> = session.inner.chains().iter().map(|c| c.q).collect();
+	let mut facet_values: Vec<bool> = Vec::new();
+	let mut chain_values: Vec<i64> = Vec::new();
 	// Borrow the rendering context out of the session so the solution callback
 	// can hold it while the solver is borrowed mutably for the solve.
 	let fzn = &session.fzn;
@@ -410,6 +421,8 @@ fn solution_json(session: &mut WasmSession) -> Json {
 	// items and `ide/vis.mzn` visualisations. Mirrors huub-cli's `SolutionWrap`.
 	let mut fzn_text = String::new();
 	let status = session.inner.solve_current(|sol| {
+		facet_values = candidate_views.iter().map(|v| v.val(sol)).collect();
+		chain_values = chain_views.iter().map(|q| q.val(sol)).collect();
 		for named in &fzn.output {
 			match named {
 				NamedRef::Variable(var) => {
@@ -436,7 +449,13 @@ fn solution_json(session: &mut WasmSession) -> Json {
 		fzn_text.push_str("----------\n");
 	});
 	match status {
-		Status::Satisfied => json!({ "feasible": true, "outputs": outputs, "fzn": fzn_text }),
+		Status::Satisfied => json!({
+			"feasible": true,
+			"outputs": outputs,
+			"fzn": fzn_text,
+			"facetValues": facet_values,
+			"chainValues": chain_values,
+		}),
 		Status::Unsatisfiable => {
 			json!({ "feasible": false, "error": "no solution under the current assumptions" })
 		}
@@ -695,6 +714,39 @@ mod tests {
 			);
 		}
 		assert!(fzn.trim_end().ends_with("----------"), "{fzn}");
+	}
+
+	#[test]
+	fn solution_reports_facet_and_chain_values() {
+		let state = init_vrp();
+		let candidates = state["candidates"].as_u64().unwrap() as usize;
+		let _ = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		let state = dispatch(r#"{"cmd":"list"}"#);
+		let solution = dispatch(r#"{"cmd":"solution"}"#);
+		let values = solution["facetValues"].as_array().unwrap();
+		assert_eq!(values.len(), candidates, "{solution}");
+		// The witness satisfies the asserted facet and every forced candidate.
+		assert_eq!(values[2], json!(true));
+		for forced in state["forced"].as_array().unwrap() {
+			let index = forced["index"].as_u64().unwrap() as usize;
+			match forced["class"].as_str().unwrap() {
+				"ForcedTrue" => assert_eq!(values[index], json!(true), "{forced}"),
+				"ForcedFalse" => assert_eq!(values[index], json!(false), "{forced}"),
+				_ => {}
+			}
+		}
+		// Each chain's quantity lies within its reachable range.
+		let chains = state["chains"].as_array().unwrap();
+		let chain_values = solution["chainValues"].as_array().unwrap();
+		assert_eq!(chain_values.len(), chains.len());
+		for (chain, value) in chains.iter().zip(chain_values) {
+			let range = chain["range"].as_array().unwrap();
+			let v = value.as_i64().unwrap();
+			assert!(
+				range[0].as_i64().unwrap() <= v && v <= range[1].as_i64().unwrap(),
+				"{chain} {v}"
+			);
+		}
 	}
 
 	#[test]

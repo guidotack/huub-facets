@@ -15,6 +15,11 @@
 //   Global forced    — what the model forces on its own (the empty-stack
 //                      consequences), independent of any user choice.
 // Moves between panes animate with a FLIP transition keyed by candidate index.
+//
+// When the app supplies `app.witness` (the example solution currently shown,
+// with `facetValues` per candidate and `chainValues` per chain), the panel marks
+// which way that solution resolves each open facet and where each chain's
+// quantity lies, so the example can be read against the open choices.
 
 // Tiny hyperscript helper for HTML elements.
 function h(tag, props, ...children) {
@@ -101,12 +106,21 @@ function weightCell(app, index, maxTrue) {
   );
 }
 
+// The value candidate `index` takes in the example solution, if one is shown.
+function witnessValue(app, index) {
+  const values = app.witness && app.witness.facetValues;
+  return values ? values[index] : undefined;
+}
+
 function openItem(app, c, handlers, maxTrue) {
   const controls = [];
   if (app.weights || app.weighing) controls.push(weightCell(app, c.index, maxTrue));
+  const shown = witnessValue(app, c.index);
+  const mark = (value) => (shown === value ? " in-witness" : "");
+  const tip = (value) => `assume this is ${value}` + (shown === value ? " (the example solution has this value)" : "");
   controls.push(
-    h("button", { class: "assert-true", title: "assume this is true", disabled: app.busy, onClick: () => handlers.onAssert(c.index, true) }, "true"),
-    h("button", { class: "assert-false", title: "assume this is false", disabled: app.busy, onClick: () => handlers.onAssert(c.index, false) }, "false"),
+    h("button", { class: "assert-true" + mark(true), title: tip(true), disabled: app.busy, onClick: () => handlers.onAssert(c.index, true) }, "true"),
+    h("button", { class: "assert-false" + mark(false), title: tip(false), disabled: app.busy, onClick: () => handlers.onAssert(c.index, false) }, "false"),
   );
   return h("div", { class: "char-item open", "data-index": String(c.index) }, itemText(app, c.label), h("div", { class: "char-controls" }, ...controls));
 }
@@ -163,11 +177,13 @@ function renderCharacteristics(app, handlers) {
     { class: "pane-action", disabled: app.busy, onClick: handlers.onComputeWeights, title: "compute how many other facets asserting each would remove (true / false)" },
     app.weighing ? "Computing…" : "Compute weights",
   );
-  const openPane = pane(
-    paneHead("Open", "you can still decide these", weightsBtn),
-    app.state.facets.map((f) => openItem(app, f, handlers, maxTrue)),
-    "no open characteristics — everything is decided or forced",
-  );
+  const openItems = app.state.facets.map((f) => openItem(app, f, handlers, maxTrue));
+  if (openItems.length && app.witness && app.witness.facetValues) {
+    openItems.push(
+      h("div", { class: "witness-legend muted" }, h("span", { class: "witness-dot" }), "the value in the example solution shown — either choice is still possible"),
+    );
+  }
+  const openPane = pane(paneHead("Open", "you can still decide these", weightsBtn), openItems, "no open characteristics — everything is decided or forced");
 
   const resetBtn = h("button", { class: "pane-action", title: "clear all assumptions", disabled: app.busy || app.stack.length === 0, onClick: handlers.onReset }, "Reset");
   const topIndex = app.stack.length - 1;
@@ -188,7 +204,7 @@ function renderCharacteristics(app, handlers) {
 
 // --- Chains (quantity number lines + bound controls) ---
 
-function chainNumberLine(app, chain) {
+function chainNumberLine(app, chain, shown) {
   const initial = app.initialRanges[chain.label];
   if (!initial) return h("div", { class: "muted" }, "no range");
   const [lo0, hi0] = initial;
@@ -204,6 +220,9 @@ function chainNumberLine(app, chain) {
     const width = (((hi - lo) / spanv) * 100).toFixed(2);
     wrap.appendChild(h("div", { class: "numline-fill", style: `left:${pct(lo)}%;width:${width}%` }));
   }
+  if (shown != null) {
+    wrap.appendChild(h("div", { class: "numline-witness", style: `left:${pct(shown)}%`, title: `the example solution has ${chain.label} = ${shown}` }));
+  }
   wrap.appendChild(h("span", { class: "numline-end left" }, String(lo0)));
   wrap.appendChild(h("span", { class: "numline-end right" }, String(hi0)));
   return wrap;
@@ -211,7 +230,9 @@ function chainNumberLine(app, chain) {
 
 function renderChains(app, handlers) {
   const body = [];
-  for (const chain of app.state.chains) {
+  const chainValues = (app.witness && app.witness.chainValues) || [];
+  app.state.chains.forEach((chain, ci) => {
+    const shown = chainValues[ci];
     const card = h("div", { class: "chain-card" });
     let reading;
     if (!chain.feasible) reading = "infeasible";
@@ -219,10 +240,15 @@ function renderChains(app, handlers) {
     else if (chain.range) reading = `${chain.range[0]} … ${chain.range[1]} (freedom ${chain.range[1] - chain.range[0]})`;
     else reading = "—";
     card.appendChild(
-      h("div", { class: "chain-head" }, h("code", { title: describe(app, chain.label) }, chain.label), h("span", { class: "chain-reading" }, reading)),
+      h(
+        "div",
+        { class: "chain-head" },
+        h("code", { title: describe(app, chain.label) }, chain.label),
+        h("span", { class: "chain-reading" }, reading, shown != null ? h("span", { class: "chain-witness muted" }, ` · example: ${shown}`) : null),
+      ),
     );
     card.appendChild(h("div", { class: "chain-desc muted" }, describe(app, chain.label)));
-    card.appendChild(chainNumberLine(app, chain));
+    card.appendChild(chainNumberLine(app, chain, shown));
 
     const [lo0, hi0] = app.initialRanges[chain.label] || [0, 0];
     if (hi0 > lo0) {
@@ -235,7 +261,7 @@ function renderChains(app, handlers) {
       card.appendChild(h("div", { class: "row gap chain-controls" }, dir, slider, valOut, apply));
     }
     body.push(card);
-  }
+  });
   return section("What it costs", ...body);
 }
 

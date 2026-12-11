@@ -201,6 +201,25 @@ button.primary:hover:not(:disabled) {
 .facet-pane .assert-false {
   color: var(--false);
 }
+/* The value an open facet takes in the example solution shown. */
+.facet-pane .in-witness::before,
+.facet-pane .witness-dot {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 2px;
+}
+.facet-pane .witness-dot {
+  background: var(--muted);
+}
+.facet-pane .witness-legend {
+  font-size: 0.78rem;
+  padding: 6px 2px 0;
+}
 
 /* Value tags: "= true" for assumptions, "→ true" for consequences */
 .facet-pane .val {
@@ -323,6 +342,16 @@ button.primary:hover:not(:disabled) {
   margin-left: -6px;
   background: var(--accent);
   border-radius: 50%;
+}
+.facet-pane .numline-witness {
+  position: absolute;
+  top: 14px;
+  width: 2px;
+  height: 18px;
+  margin-left: -1px;
+  background: var(--ink);
+  border-radius: 1px;
+  transition: left 0.25s ease;
 }
 .facet-pane .numline-end {
   position: absolute;
