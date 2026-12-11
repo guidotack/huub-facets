@@ -148,7 +148,7 @@ button.primary:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 7px 0;
+  padding: 5px 0;
   border-bottom: 1px solid var(--line);
 }
 .facet-pane .char-item:last-child {
@@ -180,9 +180,15 @@ button.primary:hover:not(:disabled) {
   flex-direction: column;
   min-width: 0;
 }
-.facet-pane .char-desc {
-  color: var(--muted);
-  font-size: 0.8rem;
+/* Descriptions are tooltips: mark labels that have one. */
+.facet-pane .char-text[title],
+.facet-pane .chain-head code[title] {
+  cursor: help;
+}
+.facet-pane .char-text[title] code,
+.facet-pane .chain-head code[title] {
+  text-decoration: underline dotted #adb5bd;
+  text-underline-offset: 3px;
 }
 .facet-pane .char-controls {
   display: flex;
@@ -307,10 +313,6 @@ button.primary:hover:not(:disabled) {
 .facet-pane .chain-reading {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-}
-.facet-pane .chain-desc {
-  font-size: 0.82rem;
-  margin-bottom: 6px;
 }
 .facet-pane .numline {
   position: relative;

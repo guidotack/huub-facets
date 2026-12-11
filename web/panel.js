@@ -59,9 +59,11 @@ function describe(app, label) {
   return app.descriptions.get(label) || "";
 }
 
+// A property's label; its description is shown as a tooltip, which keeps the
+// panel compact.
 function itemText(app, label) {
   const desc = describe(app, label);
-  return h("div", { class: "char-text" }, h("code", { title: desc }, label), h("span", { class: "char-desc" }, desc));
+  return h("div", { class: "char-text", title: desc || null }, h("code", null, label));
 }
 
 function renderMessage(app) {
@@ -480,11 +482,10 @@ function renderChains(app, handlers) {
       h(
         "div",
         { class: "chain-head" },
-        h("code", { title: describe(app, chain.label) }, chain.label),
+        h("code", { title: describe(app, chain.label) || null }, chain.label),
         h("span", { class: "chain-reading" }, reading, shown != null ? h("span", { class: "chain-witness muted" }, ` · example: ${shown}`) : null),
       ),
     );
-    card.appendChild(h("div", { class: "chain-desc muted" }, describe(app, chain.label)));
     card.appendChild(chainNumberLine(app, chain, shown));
 
     const [lo0, hi0] = app.initialRanges[chain.label] || [0, 0];

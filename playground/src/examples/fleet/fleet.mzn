@@ -46,13 +46,14 @@ var 0..2: spread ::facet("spread", "violation of alldifferent(A, C, D)")
   = 3 - nvalue([veh[A], veh[C], veh[D]]);
 
 % ---------------------------------------------------------------------------
-% Boolean properties. The paper writes use(v), X~Y (same van) and F->v1.
+% Boolean properties, labelled in the paper's notation: use(v) (van v is
+% used), X~Y (customers X and Y share a van) and F→v1 (F rides on van v1).
 % ---------------------------------------------------------------------------
 var bool: use_v3  = exists(c in CUST)( veh[c] = 3 );  % use(v3): small van used
 var bool: same_AD = veh[A] = veh[D];                  % A~D
 var bool: same_CF = veh[C] = veh[F];                  % C~F
 var bool: same_AF = veh[A] = veh[F];                  % A~F
-var bool: F_on_v1 = veh[F] = 1;                       % F->v1
+var bool: F_on_v1 = veh[F] = 1;                       % F→v1
 var bool: same_BE = veh[B] = veh[E];                  % B~E (a hard constraint)
 var bool: use_v2  = exists(c in CUST)( veh[c] = 2 );  % use(v2)
 var bool: same_DF = veh[D] = veh[F];                  % D~F
@@ -62,7 +63,7 @@ var bool: same_DF = veh[D] = veh[F];                  % D~F
 % this one, e.g. fleet_structural.mzn.
 constraint huub_facet(
   [use_v3, same_AD, same_CF, same_AF, F_on_v1, same_BE, use_v2, same_DF],
-  ["use_v3", "same_AD", "same_CF", "same_AF", "F_on_v1", "same_BE", "use_v2", "same_DF"],
+  ["use(v3)", "A~D", "C~F", "A~F", "F→v1", "B~E", "use(v2)", "D~F"],
   ["the small van v3 is used",
    "customers A and D share a van",
    "customers C and F share a van",
