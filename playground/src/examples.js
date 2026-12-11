@@ -1,6 +1,8 @@
 // Starter models for the facet playground. Each is a self-contained MiniZinc
 // project demonstrating a facade of the facet workflow.
 
+import fleetModel from './examples/fleet/fleet.mzn?raw';
+import fleetVis from './examples/fleet/fleet-vis.html?raw';
 import vrpModel from './examples/vrp/vrp.mzn?raw';
 import vrpData from './examples/vrp/vrp_data.dzn?raw';
 import vrpMap from './examples/vrp/vrp-map.html?raw';
@@ -64,6 +66,13 @@ solve satisfy;
 `;
 
 export const EXAMPLES = [
+    {
+        name: 'Running example (paper)',
+        files: [
+            { name: 'fleet.mzn', contents: fleetModel },
+            { name: 'fleet-vis.html', contents: fleetVis },
+        ],
+    },
     {
         name: 'Laptop configuration',
         files: [{ name: 'config.mzn', contents: LAPTOP }],

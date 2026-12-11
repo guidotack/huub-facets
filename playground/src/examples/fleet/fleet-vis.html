@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Running example</title>
+        <!-- The MiniZinc IDE visualisation API (rewritten to the playground's
+         connector when this page is hosted). -->
+        <script src="/minizinc-ide.js"></script>
+        <style>
+            :root {
+                --muted: #6b7280;
+                --ink: #1b1f24;
+                font-family:
+                    system-ui,
+                    -apple-system,
+                    'Segoe UI',
+                    Roboto,
+                    sans-serif;
+            }
+            html,
+            body {
+                margin: 0;
+                height: 100%;
+            }
+            body {
+                display: flex;
+                flex-direction: column;
+                padding: 10px;
+                box-sizing: border-box;
+                color: var(--ink);
+            }
+            #scene {
+                flex: 1 1 auto;
+                min-height: 0;
+                display: flex;
+                justify-content: center;
+            }
+            #scene svg {
+                width: 100%;
+                height: 100%;
+                max-height: 420px;
+            }
+            #caption {
+                margin-top: 6px;
+                font-size: 0.9rem;
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px 14px;
+                align-items: center;
+                justify-content: center;
+            }
+            .swatch {
+                display: inline-block;
+                width: 12px;
+                height: 12px;
+                border-radius: 3px;
+                margin-right: 4px;
+                vertical-align: -1px;
+            }
+            .muted {
+                color: var(--muted);
+            }
+            text {
+                font-family: inherit;
+            }
+            .road {
+                fill: #eef0f2;
+            }
+            .road-edge {
+                stroke: #adb5bd;
+                stroke-width: 1;
+            }
+            .marker {
+                fill: #868e96;
+                font-size: 10px;
+                text-anchor: middle;
+                dominant-baseline: middle;
+            }
+            .depot-box {
+                fill: none;
+                stroke: #adb5bd;
+                stroke-dasharray: 5 4;
+            }
+            .small {
+                fill: #868e96;
+                font-size: 11px;
+            }
+            .label {
+                font-size: 12px;
+                fill: var(--ink);
+            }
+            .house-body {
+                fill: #fff;
+                stroke: #495057;
+                stroke-width: 1.2;
+                transition:
+                    fill 0.2s ease,
+                    stroke 0.2s ease;
+            }
+            .house-roof {
+                fill: #dee2e6;
+                stroke: #495057;
+                stroke-width: 1.2;
+                stroke-linejoin: round;
+                transition:
+                    fill 0.2s ease,
+                    stroke 0.2s ease;
+            }
+            .house-name {
+                font-size: 12px;
+                font-weight: 700;
+                text-anchor: middle;
+                dominant-baseline: middle;
+            }
+            .parcel {
+                fill: #d2b48c;
+                stroke: #8b6b3d;
+                stroke-width: 0.8;
+                transition: opacity 0.2s ease;
+            }
+            .slot {
+                fill: #fff;
+                stroke: #ced4da;
+                stroke-width: 1;
+            }
+            .slot-name {
+                font-size: 9px;
+                font-weight: 700;
+                fill: #fff;
+                text-anchor: middle;
+                dominant-baseline: central;
+                pointer-events: none;
+            }
+            .van-body {
+                fill: #fff;
+                stroke: #495057;
+                stroke-width: 1.2;
+            }
+            .van-cab {
+                fill: #dee2e6;
+                stroke: #495057;
+                stroke-width: 1.2;
+                stroke-linejoin: round;
+            }
+            .wheel {
+                fill: #343a40;
+            }
+            .van.unused {
+                opacity: 0.35;
+            }
+            .trip {
+                fill: none;
+                stroke-width: 4;
+                stroke-linecap: round;
+                opacity: 0.9;
+            }
+            .trip-length {
+                font-size: 10px;
+                font-weight: 700;
+                paint-order: stroke;
+                stroke: #fff;
+                stroke-width: 3px;
+            }
+            .bracket {
+                fill: none;
+                stroke: #495057;
+                stroke-width: 1.2;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="scene"></div>
+        <div id="caption">
+            <span class="muted">waiting for a solution</span>
+        </div>
+
+        <script>
+            // Draws the running example like Fig. 1 of the paper: houses along a road
+            // at their distance from the depot, with their demand as parcels, and the
+            // three vans at the depot with their capacity as empty slots. A solution
+            // colours each house by its van, loads its parcels into that van, and
+            // draws each used van's trip out to its farthest customer.
+            const SVG = 'http://www.w3.org/2000/svg';
+            const VAN_COLORS = ['#d6336c', '#1c7ed6', '#2f9e44', '#f08c00'];
+            const vanColor = (v) => VAN_COLORS[(v - 1) % VAN_COLORS.length];
+
+            // The paper's Table 1 lists the 14 solutions; identify the shown one by
+            // the van of each customer A..F.
+            const TABLE = [
+                '212211',
+                '213211',
+                '312211',
+                '111112',
+                '122221',
+                '113112',
+                '123221',
+                '132231',
+                '131132',
+                '231231',
+                '232231',
+                '311112',
+                '321221',
+                '322221',
+            ];
+
+            // Layout (SVG user units).
+            const U = 84; // one unit of distance along the road
+            const X0 = 230; // x of distance 0 (the end of the road at the depot)
+            const ROAD_Y = 170;
+            const ROAD_H = 42;
+            const SQ = 11; // a parcel
+            const SLOT = 15; // a slot in a van
+
+            function el(tag, attrs = {}, children = []) {
+                const node = document.createElementNS(SVG, tag);
+                for (const [k, v] of Object.entries(attrs))
+                    node.setAttribute(k, v);
+                for (const c of children)
+                    node.appendChild(
+                        typeof c === 'string' ? document.createTextNode(c) : c,
+                    );
+                return node;
+            }
+
+            // Customers in the paper's figure: above the road, except for the two
+            // ends of the parcel (B and E), which sit below it.
+            function side(name, data) {
+                return name === 'B' || name === 'E' ? 1 : -1;
+            }
+
+            function drawScene(data) {
+                const n = data.names.length;
+                const maxPos = Math.max(...data.pos);
+                const width = X0 + (maxPos + 0.9) * U;
+                const svg = el('svg', {
+                    viewBox: `0 50 ${width} 232`,
+                    role: 'img',
+                    'aria-label': 'The running example',
+                });
+                const g = {
+                    road: el('g'),
+                    trips: el('g'),
+                    houses: el('g'),
+                    vans: el('g'),
+                };
+                svg.append(g.road, g.trips, g.houses, g.vans);
+
+                // Road with distance markers.
+                const roadEnd = X0 + (maxPos + 0.5) * U;
+                g.road.append(
+                    el('rect', {
+                        x: X0 - 8,
+                        y: ROAD_Y - ROAD_H / 2,
+                        width: roadEnd - X0 + 8,
+                        height: ROAD_H,
+                        class: 'road',
+                    }),
+                    el('line', {
+                        x1: X0 - 8,
+                        y1: ROAD_Y - ROAD_H / 2,
+                        x2: roadEnd,
+                        y2: ROAD_Y - ROAD_H / 2,
+                        class: 'road-edge',
+                    }),
+                    el('line', {
+                        x1: X0 - 8,
+                        y1: ROAD_Y + ROAD_H / 2,
+                        x2: roadEnd,
+                        y2: ROAD_Y + ROAD_H / 2,
+                        class: 'road-edge',
+                    }),
+                );
+                for (let k = 0; k <= maxPos; k++)
+                    g.road.append(
+                        el(
+                            'text',
+                            { x: X0 + k * U, y: ROAD_Y + 13, class: 'marker' },
+                            [String(k)],
+                        ),
+                    );
+
+                // Houses with their parcels.
+                const houses = [];
+                for (let i = 0; i < n; i++) {
+                    const name = data.names[i];
+                    const s = side(name, data);
+                    const cx = X0 + data.pos[i] * U;
+                    const base =
+                        s < 0
+                            ? ROAD_Y - ROAD_H / 2 - 22
+                            : ROAD_Y + ROAD_H / 2 + 46;
+                    const house = el('g');
+                    const body = el('rect', {
+                        x: cx - 15,
+                        y: base - 20,
+                        width: 30,
+                        height: 20,
+                        class: 'house-body',
+                    });
+                    const roof = el('polygon', {
+                        points: `${cx - 19},${base - 20} ${cx},${base - 36} ${cx + 19},${base - 20}`,
+                        class: 'house-roof',
+                    });
+                    house.append(
+                        body,
+                        roof,
+                        el(
+                            'text',
+                            { x: cx, y: base - 9, class: 'house-name' },
+                            [name],
+                        ),
+                    );
+                    const parcels = el('g');
+                    for (let p = 0; p < data.demand[i]; p++) {
+                        const col = p % 3,
+                            row = Math.floor(p / 3);
+                        parcels.append(
+                            el('rect', {
+                                x: cx + 22 + col * (SQ + 2),
+                                y: base - SQ - row * (SQ + 2),
+                                width: SQ,
+                                height: SQ,
+                                rx: 1.5,
+                                class: 'parcel',
+                            }),
+                        );
+                    }
+                    house.append(parcels);
+                    house.append(
+                        el('title', {}, [
+                            `customer ${name}: distance ${data.pos[i]}, demand ${data.demand[i]}`,
+                        ]),
+                    );
+                    g.houses.append(house);
+                    houses.push({ body, roof, parcels });
+                }
+
+                // The parcel exchanged by B and E: a bracket below the road.
+                const iB = data.names.indexOf('B'),
+                    iE = data.names.indexOf('E');
+                if (iB >= 0 && iE >= 0) {
+                    const x1 = X0 + Math.min(data.pos[iB], data.pos[iE]) * U;
+                    const x2 = X0 + Math.max(data.pos[iB], data.pos[iE]) * U;
+                    const y = ROAD_Y + ROAD_H / 2 + 64;
+                    g.houses.append(
+                        el('path', {
+                            d: `M${x1},${y - 10} v10 H${x2} v-10`,
+                            class: 'bracket',
+                        }),
+                        el('rect', {
+                            x: (x1 + x2) / 2 - 118,
+                            y: y - 8,
+                            width: 236,
+                            height: 16,
+                            fill: '#fff',
+                        }),
+                        el(
+                            'text',
+                            {
+                                x: (x1 + x2) / 2,
+                                y: y + 4,
+                                class: 'label',
+                                'text-anchor': 'middle',
+                            },
+                            ['B and E exchange a parcel: same van'],
+                        ),
+                    );
+                }
+
+                // Depot with the vans.
+                const vanTop = ROAD_Y - 96;
+                g.vans.append(
+                    el('rect', {
+                        x: 10,
+                        y: vanTop - 14,
+                        width: X0 - 26,
+                        height: 210,
+                        rx: 8,
+                        class: 'depot-box',
+                    }),
+                    el('text', { x: 18, y: vanTop + 190, class: 'small' }, [
+                        'depot',
+                    ]),
+                );
+                const vans = [];
+                for (let v = 0; v < data.cap.length; v++) {
+                    const cap = data.cap[v];
+                    const cols = Math.ceil(cap / 2);
+                    const w = cols * (SLOT + 3) + 7;
+                    const right = X0 - 28; // the front bumper
+                    const left = right - 26 - w;
+                    const top = vanTop + v * 64;
+                    const van = el('g', { class: 'van' });
+                    van.append(
+                        el('rect', {
+                            x: left,
+                            y: top,
+                            width: w,
+                            height: 2 * (SLOT + 3) + 7,
+                            rx: 2,
+                            class: 'van-body',
+                        }),
+                        el('path', {
+                            d: `M${left + w},${top + 45} V${top + 10} H${left + w + 14} L${left + w + 26},${top + 26} V${top + 45} Z`,
+                            class: 'van-cab',
+                        }),
+                        el('circle', {
+                            cx: left + 10,
+                            cy: top + 46,
+                            r: 4.5,
+                            class: 'wheel',
+                        }),
+                        el('circle', {
+                            cx: left + w + 14,
+                            cy: top + 46,
+                            r: 4.5,
+                            class: 'wheel',
+                        }),
+                        el(
+                            'text',
+                            {
+                                x: left - 8,
+                                y: top + 25,
+                                class: 'label',
+                                'text-anchor': 'end',
+                            },
+                            [`v${v + 1} (${cap})`],
+                        ),
+                    );
+                    const slots = [];
+                    for (let s = 0; s < cap; s++) {
+                        const col = Math.floor(s / 2),
+                            row = s % 2;
+                        const x = left + 5 + col * (SLOT + 3),
+                            y = top + 5 + row * (SLOT + 3);
+                        const rect = el('rect', {
+                            x,
+                            y,
+                            width: SLOT,
+                            height: SLOT,
+                            rx: 2,
+                            class: 'slot',
+                        });
+                        const label = el(
+                            'text',
+                            {
+                                x: x + SLOT / 2,
+                                y: y + SLOT / 2,
+                                class: 'slot-name',
+                            },
+                            [''],
+                        );
+                        van.append(rect, label);
+                        slots.push({ rect, label });
+                    }
+                    g.vans.append(van);
+                    vans.push({ van, slots });
+                }
+
+                document.getElementById('scene').replaceChildren(svg);
+                return { data, g, houses, vans };
+            }
+
+            function clearSolution(h) {
+                h.g.trips.replaceChildren();
+                for (const house of h.houses) {
+                    house.body.style.fill = '';
+                    house.body.style.stroke = '';
+                    house.roof.style.fill = '';
+                    house.roof.style.stroke = '';
+                    house.parcels.style.opacity = '';
+                }
+                for (const { van, slots } of h.vans) {
+                    van.classList.remove('unused');
+                    for (const s of slots) {
+                        s.rect.style.fill = '';
+                        s.rect.style.stroke = '';
+                        s.label.textContent = '';
+                    }
+                }
+            }
+
+            function showSolution(h, sol) {
+                clearSolution(h);
+                const { data } = h;
+                const veh = sol.veh;
+                const used = data.cap.map(() => []);
+                veh.forEach((v, i) => used[v - 1].push(i));
+
+                // Houses take their van's colour; their parcels move into the van.
+                veh.forEach((v, i) => {
+                    const house = h.houses[i];
+                    house.body.style.fill = vanColor(v) + '22';
+                    house.body.style.stroke = vanColor(v);
+                    house.roof.style.fill = vanColor(v) + '55';
+                    house.roof.style.stroke = vanColor(v);
+                    house.parcels.style.opacity = '0.15';
+                });
+                used.forEach((customers, v) => {
+                    const { van, slots } = h.vans[v];
+                    if (customers.length === 0) van.classList.add('unused');
+                    let s = 0;
+                    for (const i of customers)
+                        for (
+                            let p = 0;
+                            p < data.demand[i] && s < slots.length;
+                            p++, s++
+                        ) {
+                            slots[s].rect.style.fill = vanColor(v + 1);
+                            slots[s].rect.style.stroke = vanColor(v + 1);
+                            slots[s].label.textContent = data.names[i];
+                        }
+                });
+
+                // Each used van drives out to its farthest customer and back;
+                // the label is the distance driven, its share of the cost.
+                used.forEach((customers, v) => {
+                    if (customers.length === 0) return;
+                    const far = Math.max(...customers.map((i) => data.pos[i]));
+                    const y = ROAD_Y - 12 + v * 7;
+                    const x1 = X0 - 20,
+                        x2 = X0 + far * U;
+                    h.g.trips.append(
+                        el('path', {
+                            d: `M${x1},${y} H${x2}`,
+                            class: 'trip',
+                            stroke: vanColor(v + 1),
+                        }),
+                        el('circle', {
+                            cx: x2,
+                            cy: y,
+                            r: 4,
+                            fill: vanColor(v + 1),
+                        }),
+                        el(
+                            'text',
+                            {
+                                x: x2 + 8,
+                                y: y + 3.5,
+                                class: 'trip-length',
+                                fill: vanColor(v + 1),
+                            },
+                            [String(2 * far)],
+                        ),
+                    );
+                });
+
+                // Caption: the van groups as in Table 1, the cost and the spread.
+                const code = veh.join('');
+                const row = TABLE.indexOf(code);
+                const groups = used.map((customers, v) => {
+                    const sw = `<span class="swatch" style="background:${vanColor(v + 1)}"></span>`;
+                    const who = customers.length
+                        ? customers.map((i) => data.names[i]).join(' ')
+                        : '–';
+                    return `<span>${sw}v${v + 1}: <strong>${who}</strong></span>`;
+                });
+                const parts = [];
+                if (row >= 0)
+                    parts.push(
+                        `<span>S<sub>${row + 1}</sub> in Table 1</span>`,
+                    );
+                parts.push(...groups);
+                parts.push(`<span>cost <strong>${sol.cost}</strong></span>`);
+                parts.push(
+                    `<span>spread <strong>${sol.spread}</strong></span>`,
+                );
+                document.getElementById('caption').innerHTML = parts.join('');
+            }
+
+            // ---- wire up to the visualisation API ----
+            let handle = null,
+                pending = -1;
+
+            async function show(idx) {
+                if (!handle) {
+                    pending = idx;
+                    return;
+                }
+                const n = await MiniZincIDE.getNumSolutions();
+                if (n === 0) {
+                    clearSolution(handle);
+                    document.getElementById('caption').innerHTML =
+                        '<span class="muted">no solution under the current assumptions</span>';
+                    return;
+                }
+                const sol = await MiniZincIDE.getSolution(idx);
+                showSolution(handle, sol.data);
+            }
+
+            MiniZincIDE.getUserData().then((data) => {
+                handle = drawScene(data);
+                show(pending);
+            });
+            MiniZincIDE.on('solution', () => show(-1));
+            MiniZincIDE.on('goToSolution', (idx) => show(idx));
+            MiniZincIDE.on('status', (s) => {
+                if (s && s.status && s.status !== 'SATISFIED' && handle) {
+                    clearSolution(handle);
+                    document.getElementById('caption').innerHTML =
+                        '<span class="muted">no solution under the current assumptions</span>';
+                }
+            });
+        </script>
+    </body>
+</html>
