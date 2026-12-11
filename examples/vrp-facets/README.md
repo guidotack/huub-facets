@@ -237,7 +237,7 @@ them directly.
 
 ## Web-demo assets
 
-This instance also backs the browser-based facet demo (`docs/design/facet-web-demo.md`), which runs
+This instance also backs the standalone browser demo in `web/`, which runs
 Huub compiled to WebAssembly (`crates/huub-wasm`) against precompiled static assets. Regenerate them
 from the model with:
 

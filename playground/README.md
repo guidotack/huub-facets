@@ -30,8 +30,6 @@ editor model ──(flatten, minizinc-js)──► { FlatZinc JSON, .ozn }
 - The Huub MiniZinc library (`share/minizinc/huub`) is injected into minizinc-js's
   virtual filesystem so the facet predicates/annotations flatten.
 
-The full design and the validated pipeline are in `../docs/design/facet-playground.md`.
-
 ## Building
 
 Prerequisites: a Huub WASM build, a patched minizinc-js build, and Node.
@@ -45,7 +43,7 @@ RUSTFLAGS="-Clink-arg=-sEXPORTED_FUNCTIONS=_huub_init,_huub_command,_huub_free,_
   cargo build -p huub-wasm --target wasm32-unknown-emscripten --release
 
 # 2. Build the patched minizinc-js against a MiniZinc-to-WASM build
-#    (see docs/design/facet-playground.md, Phase 1, for producing the WASM):
+#    (https://github.com/guidotack/minizinc-js-facets, branch `facets`):
 cd ../../minizinc-js && MZN_WASM_DIR=/path/to/minizinc-install npm install && npm run build
 
 # 3. Vendor the artifacts and run the playground:
