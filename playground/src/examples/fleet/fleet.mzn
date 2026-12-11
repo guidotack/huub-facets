@@ -58,9 +58,14 @@ var bool: same_BE = veh[B] = veh[E];                  % B~E (a hard constraint)
 var bool: use_v2  = exists(c in CUST)( veh[c] = 2 );  % use(v2)
 var bool: same_DF = veh[D] = veh[F];                  % D~F
 
-% Facet-counting weights depend on which properties are present (the solution
-% set does not). Further properties are added in separate files that include
-% this one, e.g. fleet_structural.mzn.
+% The properties to explore. To try another one, declare it with ::facet and
+% press Run, for example a property defined by a global constraint:
+%
+%   var bool: alldiff_ACD ::facet("alldiff(A,C,D)", "A, C and D on three different vans")
+%     = alldifferent([veh[A], veh[C], veh[D]]);
+%
+% A new property never changes the solutions, but it can change the weights,
+% because they count facets.
 constraint huub_facet(
   [use_v3, same_AD, same_CF, same_AF, F_on_v1, same_BE, use_v2, same_DF],
   ["use(v3)", "A~D", "C~F", "A~F", "F→v1", "B~E", "use(v2)", "D~F"],
