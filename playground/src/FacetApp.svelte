@@ -214,6 +214,13 @@
     let visualisation;
     let hasVisualisation = false;
     let activeTab = 'output'; // the Output/Visualisation column: 'output' | 'visualisation'
+    // The tab the user picked explicitly for the current project, if any. A
+    // model with a visualisation opens on it unless the user chose Output.
+    let chosenTab = null;
+    function showPane(tab) {
+        activeTab = tab;
+        chosenTab = tab;
+    }
     let runStart = 0; // wall-clock origin so visualisation times are relative
     let splitMain = 62; // left column (editor + output) | facets divider, %
     let splitLeft = 60; // editor | output/visualisation divider, %
@@ -342,6 +349,7 @@
             // ---- 3. initialise the facet engine ----
             const initial = await app.client.init(fzn);
             if (initial.error) {
+                activeTab = 'output';
                 emit({ type: 'error', what: 'error', message: initial.error });
                 emit({ type: 'exit', code: 1 });
                 return;
@@ -358,6 +366,7 @@
             // ---- 4. show an initial solution ----
             await refreshSolution();
         } catch (e) {
+            activeTab = 'output'; // show the error
             emit({
                 type: 'error',
                 what: 'error',
@@ -372,6 +381,7 @@
     async function registerVisualisation(trace) {
         if (!hasVisualisation) {
             hasVisualisation = true;
+            if (chosenTab !== 'output') activeTab = 'visualisation';
         }
         await tick();
         const file = files.find((f) => f.name === trace.message.url);
@@ -539,6 +549,7 @@
     async function loadExample(i) {
         if (!ready || busy) return;
         exampleIndex = i;
+        chosenTab = null;
         openProject(examples[i]);
         await tick(); // let the editor remount with the new document
         run();
@@ -630,7 +641,7 @@
                                 <ul>
                                     <li class:is-active={activeTab === 'output'}>
                                         <!-- svelte-ignore a11y-invalid-attribute a11y-missing-attribute -->
-                                        <a on:click={() => (activeTab = 'output')}
+                                        <a on:click={() => showPane('output')}
                                             >Output</a
                                         >
                                     </li>
@@ -642,8 +653,7 @@
                                             <!-- svelte-ignore a11y-invalid-attribute a11y-missing-attribute -->
                                             <a
                                                 on:click={() =>
-                                                    (activeTab =
-                                                        'visualisation')}
+                                                    showPane('visualisation')}
                                                 >Visualisation</a
                                             >
                                         </li>
