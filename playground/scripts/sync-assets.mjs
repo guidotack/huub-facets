@@ -1,10 +1,15 @@
 // Gather every vendored artifact the facet playground needs:
-//   - the patched minizinc-js build (browser ESM + worker + wasm + data)
+//   - the minizinc-js build (browser ESM + worker + wasm + data), from the
+//     `facets` branch of https://github.com/guidotack/minizinc-js-facets
 //   - the huub facet wasm engine (loader + wasm) and its classic worker
 //   - the Huub MiniZinc library, embedded as a JS path->source map
 //   - the reusable facet UI (panel.js) + its stylesheet
 //
 // Run from the playground dir: `node scripts/sync-assets.mjs`.
+//
+// MINIZINC_JS_DIR is the minizinc-js checkout, after `npm run build`
+// (default: `minizinc-js-facets` next to the huub repo). The huub-wasm build
+// is taken from this repo's `target/wasm32-unknown-emscripten/release`.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +17,9 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const playground = path.resolve(here, '..');
 const huub = path.resolve(playground, '..'); // the huub repo root
-const MZNJS = path.resolve(huub, '..', 'minizinc-js');
-const MZN_WASM =
-    process.env.MZN_WASM_DIR ||
-    path.resolve(huub, '..', 'libminizinc-fresh', 'minizinc-install');
+const MZNJS = path.resolve(
+    process.env.MINIZINC_JS_DIR || path.join(huub, '..', 'minizinc-js-facets'),
+);
 
 async function copy(src, dst) {
     await fs.mkdir(path.dirname(dst), { recursive: true });
@@ -24,7 +28,7 @@ async function copy(src, dst) {
 }
 
 async function main() {
-    // 1. Patched minizinc-js: the browser ESM goes into src/ (imported as a
+    // 1. minizinc-js: the browser ESM goes into src/ (imported as a
     //    module); the worker + wasm + data are static assets in public/.
     console.log('minizinc-js:');
     await copy(

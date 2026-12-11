@@ -42,20 +42,31 @@ RUSTFLAGS="-Clink-arg=-sEXPORTED_FUNCTIONS=_huub_init,_huub_command,_huub_free,_
   -Clink-arg=-sALLOW_MEMORY_GROWTH=1 -Clink-arg=-sMODULARIZE=1 -Clink-arg=-sEXPORT_NAME=createHuub" \
   cargo build -p huub-wasm --target wasm32-unknown-emscripten --release
 
-# 2. Build the patched minizinc-js against a MiniZinc-to-WASM build
-#    (https://github.com/guidotack/minizinc-js-facets, branch `facets`):
-cd ../../minizinc-js && MZN_WASM_DIR=/path/to/minizinc-install npm install && npm run build
+# 2. Build the minizinc-js fork (https://github.com/guidotack/minizinc-js-facets,
+#    branch `facets`) against MiniZinc compiled to WebAssembly; the demo uses
+#    libminizinc a15305f4a and emscripten 6.0.1:
+git clone -b facets https://github.com/guidotack/minizinc-js-facets ../minizinc-js-facets
+(cd ../minizinc-js-facets && npm ci && MZN_WASM_DIR=/path/to/minizinc-install npm run build)
 
 # 3. Vendor the artifacts and run the playground:
-cd ../huub/playground
-npm install
+cd playground
+npm ci
 npm run sync-assets   # gathers minizinc-js + huub-wasm + the huub mznlib + panel.js
 npm run dev           # or: npm run build && npm run preview
 ```
 
 `npm run sync-assets` (re-run whenever the Huub or minizinc-js builds change)
 copies the vendored artifacts into `public/` and `src/huub/`; those paths are
-git-ignored — regenerate them rather than committing the WASM binaries.
+git-ignored — regenerate them rather than committing the WASM binaries. It
+expects the minizinc-js checkout at `../minizinc-js-facets` relative to the huub
+repo; set `MINIZINC_JS_DIR` to use another location.
+
+To deploy under a subpath (e.g. GitHub Pages at `/<repo>/`), build with a
+relative base so every asset and worker URL resolves next to `index.html`:
+
+```sh
+BASE_PATH=./ npm run build   # the static site is in dist/
+```
 
 ## Layout
 
