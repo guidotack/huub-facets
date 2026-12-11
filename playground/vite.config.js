@@ -44,7 +44,16 @@ function lezer() {
 }
 
 // https://vitejs.dev/config/
+// The engine files under public/ (the Huub and MiniZinc workers and their
+// WebAssembly modules) keep fixed names across builds, unlike the hashed
+// bundles in assets/. Their URLs carry this build ID as a query string, so a
+// browser never pairs a new page with an engine it cached from an older build.
+const BUILD_ID = process.env.BUILD_ID || String(Date.now());
+
 export default defineConfig(() => ({
     base: process.env.BASE_PATH,
     plugins: [lezer(), svelte()],
+    define: {
+        __BUILD_ID__: JSON.stringify(BUILD_ID),
+    },
 }));

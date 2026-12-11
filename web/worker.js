@@ -11,11 +11,16 @@
 // engine returned verbatim, including in-band { error } objects — the client
 // decides how to surface those.
 
-importScripts("./vendor/huub_wasm.js"); // defines the global factory `createHuub`
+// The query string this worker was loaded with (a build ID, if any) is passed
+// on to the engine files, so they are never taken from a cache of an earlier
+// build either.
+const VERSION = self.location.search;
+
+importScripts("./vendor/huub_wasm.js" + VERSION); // defines the global factory `createHuub`
 
 // Instantiate the module immediately. The .wasm lives next to its loader in
 // vendor/, but the worker's base URL is web/, so point emscripten at vendor/.
-const ready = createHuub({ locateFile: (path) => "./vendor/" + path });
+const ready = createHuub({ locateFile: (path) => "./vendor/" + path + VERSION });
 
 let M = null;
 ready.then((mod) => {

@@ -7,7 +7,9 @@
 // Protocol: post { id, method, args }; receive { id, ok, result } | { id, ok:false, error }.
 // `result` is the engine's JSON verbatim, including in-band { error } objects.
 
-const WORKER_URL = `${import.meta.env.BASE_URL}huub/worker.js`;
+// The build ID makes every build load its own worker (and, through the worker,
+// its own engine) rather than one a browser cached from an earlier build.
+const WORKER_URL = `${import.meta.env.BASE_URL}huub/worker.js?v=${__BUILD_ID__}`;
 
 export class HuubClient {
     constructor() {

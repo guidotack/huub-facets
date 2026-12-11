@@ -260,7 +260,10 @@
         // Absolute URLs: minizinc-js loads its worker from a blob: URL, and a
         // root-relative importScripts target is invalid in that opaque-origin
         // context, so resolve against the document first.
-        const abs = (p) => new URL(`${BASE}${p}`, window.location.href).href;
+        // The build ID keeps the browser from reusing MiniZinc's worker and
+        // WebAssembly files cached from an earlier build.
+        const abs = (p) =>
+            new URL(`${BASE}${p}?v=${__BUILD_ID__}`, window.location.href).href;
         await MiniZinc.init({
             workerURL: abs('minizinc/minizinc-worker.js'),
             wasmURL: abs('minizinc/minizinc.wasm'),
