@@ -36,15 +36,13 @@ Prerequisites: a Huub WASM build, a patched minizinc-js build, and Node.
 
 ```sh
 # 1. Build the Huub facet WASM engine (emscripten). From the huub repo root;
-#    recipe in crates/huub-wasm/README.md:
-RUSTFLAGS="-Clink-arg=-sEXPORTED_FUNCTIONS=_huub_init,_huub_command,_huub_free,_malloc,_free \
-  -Clink-arg=-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,stringToNewUTF8,lengthBytesUTF8 \
-  -Clink-arg=-sALLOW_MEMORY_GROWTH=1 -Clink-arg=-sMODULARIZE=1 -Clink-arg=-sEXPORT_NAME=createHuub" \
-  cargo build -p huub-wasm --target wasm32-unknown-emscripten --release
+#    see crates/huub-wasm/README.md:
+cargo build -p huub-wasm --target wasm32-unknown-emscripten --release
 
 # 2. Build the minizinc-js fork (https://github.com/guidotack/minizinc-js-facets,
-#    branch `facets`) against MiniZinc compiled to WebAssembly; the demo uses
-#    libminizinc a15305f4a and emscripten 6.0.1:
+#    branch `facets`) against MiniZinc compiled to WebAssembly. The online
+#    explorer is built this way by the Pages workflow of
+#    https://github.com/MiniZinc/cp-facets, which records the versions:
 git clone -b facets https://github.com/guidotack/minizinc-js-facets ../minizinc-js-facets
 (cd ../minizinc-js-facets && npm ci && MZN_WASM_DIR=/path/to/minizinc-install npm run build)
 

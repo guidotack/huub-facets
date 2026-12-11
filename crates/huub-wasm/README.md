@@ -50,22 +50,20 @@ it easily.
 
 ## Build
 
-Requires the Emscripten SDK (`emcc`; tested with 6.0.1, `brew install emscripten`) and the Rust
-target (`rustup target add wasm32-unknown-emscripten`). From the repository root:
+Requires the Emscripten SDK (`emcc`; tested with 6.0.1 and 6.0.8) and the Rust target
+(`rustup target add wasm32-unknown-emscripten`). From the repository root:
 
 ```sh
-RUSTFLAGS="\
-  -Clink-arg=-sEXPORTED_FUNCTIONS=_huub_init,_huub_command,_huub_free,_malloc,_free \
-  -Clink-arg=-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,stringToNewUTF8,lengthBytesUTF8 \
-  -Clink-arg=-sALLOW_MEMORY_GROWTH=1 \
-  -Clink-arg=-sMODULARIZE=1 \
-  -Clink-arg=-sEXPORT_NAME=createHuub" \
 cargo build -p huub-wasm --target wasm32-unknown-emscripten --release
 ```
 
+The Emscripten linker settings (the exported functions, memory growth, the `createHuub` module
+factory, and linking the C++ standard library that CaDiCaL needs) are set by `build.rs`, so no
+`RUSTFLAGS` are needed.
+
 Outputs `target/wasm32-unknown-emscripten/release/huub_wasm.{js,wasm}` (~2.85 MB wasm, ~0.9 MB
 gzipped). No source changes to `pindakaas-cadical` are needed — the `cc` crate drives `em++` for the
-emscripten target, and Emscripten 6.0.1 enables the wasm exception/longjmp support CaDiCaL needs
+emscripten target, and Emscripten enables the wasm exception/longjmp support CaDiCaL needs
 automatically (no extra flags).
 
 ## Testing
