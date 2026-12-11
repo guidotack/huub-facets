@@ -168,11 +168,12 @@ The available commands are:
 - `weights [<index>...]` — weigh facets: how many facets asserting each one would remove, in *both* polarities (asserting it `true` versus `false`); see [Weighing facets](#weighing-facets). With no indices it weighs every current facet; given indices, it weighs only those (each must be a current facet). This is opt-in because it is much more expensive than `list`.
 - `assert <index> [true|false]` — assert the chosen polarity of a candidate (the polarity defaults to `true`), then recompute. Only a *current* facet can be asserted, which is what guarantees the model stays satisfiable.
 - `assert <chain> <= <n>` (or `>= <n>`) — bound a [facet chain](#softening-a-constraint-into-a-facet-chain)'s quantity, pinning it from one end. The threshold must be one that is currently a facet, which again keeps the model satisfiable.
-- `why` — explain the most recent assertion: the facets it removed, grouped by whether each became *cautious* (now true in every solution) or *non-brave* (now false in every solution).
+- `drop <index>` (or `drop <chain>`) — drop an active assertion, *any* one, not only the most recent: the facet with that candidate index, or the bound on that chain. The drop is appended to the track rather than erasing the earlier step, and the facets are recomputed; dropping only removes a constraint, so the remaining assertions stay valid. This is the `drop(f)` step of the paper's tracks.
+- `why` — explain the most recent step: for an assertion, the facets it removed, grouped by whether each became *cautious* (now true in every solution) or *non-brave* (now false in every solution); for a drop, the facets it reopened.
 - `solution` (or `sol`) — print a representative solution consistent with the current assumptions; see [Showing a solution](#showing-a-solution).
-- `withdraw` — undo the most recent assertion, restoring the previous facets from the cache.
+- `withdraw` — undo the most recent step (an assertion or a drop), restoring the previous facets from the cache.
 - `reset` — clear the whole assumption stack.
-- `status` — show the assumption stack and the current facet count.
+- `status` — show the assumption stack (the active assertions) and the current facet count, and once something has been dropped, the whole track.
 - `help` — list the commands.
 - `quit` — leave the session.
 

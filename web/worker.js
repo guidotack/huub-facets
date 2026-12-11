@@ -41,7 +41,8 @@ function handle(method, args) {
     case "init":
       return call(M._huub_init, args[0]);
     case "list":
-      return command({ cmd: "list" });
+      // args[0] is an optional track position (a rolled-back view).
+      return command(args[0] == null ? { cmd: "list" } : { cmd: "list", at: args[0] });
     case "weights":
       // args[0] is an optional array of candidate indices ("which").
       return command(args[0] ? { cmd: "weights", which: args[0] } : { cmd: "weights" });
@@ -49,12 +50,25 @@ function handle(method, args) {
       return command({ cmd: "assert", index: args[0], value: args[1] });
     case "assertChain":
       return command({ cmd: "assertChain", label: args[0], le: args[1], threshold: args[2] });
+    case "drop":
+      return command({ cmd: "drop", step: args[0] });
+    case "truncate":
+      return command({ cmd: "truncate", length: args[0] });
+    case "redirections":
+      return command({ cmd: "redirections", index: args[0], value: args[1] });
+    case "redirect":
+      return command({ cmd: "redirect", drops: args[0], index: args[1], value: args[2] });
     case "withdraw":
       return command({ cmd: "withdraw" });
     case "reset":
       return command({ cmd: "reset" });
-    case "solution":
-      return command({ cmd: "solution" });
+    case "solution": {
+      // args: optional track position, and whether to find a different example.
+      const cmd = { cmd: "solution" };
+      if (args[0] != null) cmd.at = args[0];
+      if (args[1]) cmd.another = true;
+      return command(cmd);
+    }
     default:
       throw new Error("unknown method: " + method);
   }

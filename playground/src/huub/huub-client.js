@@ -44,9 +44,9 @@ export class HuubClient {
         return this.#call('init', [fzn]);
     }
 
-    /** Current classification. -> state */
-    list() {
-        return this.#call('list', []);
+    /** Classification after the first `at` steps of the track (default: all). -> state */
+    list(at = null) {
+        return this.#call('list', [at]);
     }
 
     /** Both-polarity weights, optionally for a subset of facet indices. -> { facets } */
@@ -64,6 +64,26 @@ export class HuubClient {
         return this.#call('assertChain', [label, le, threshold]);
     }
 
+    /** Drop the activation at track position `step` (appends a drop step). -> { ok, removed, state } | { error } */
+    drop(step) {
+        return this.#call('drop', [step]);
+    }
+
+    /** Drop all steps after the first `length`. -> { ok, state } | { error } */
+    truncate(length) {
+        return this.#call('truncate', [length]);
+    }
+
+    /** Minimal sets of active steps to drop so that candidate `index` can be `value`. -> { options, possible, impossible } */
+    redirections(index, value) {
+        return this.#call('redirections', [index, value]);
+    }
+
+    /** Drop the steps in `drops`, then activate candidate `index` to `value`. -> { ok, state } | { error } */
+    redirect(drops, index, value) {
+        return this.#call('redirect', [drops, index, value]);
+    }
+
     /** Undo the last assertion. -> { ok, state } | { error } */
     withdraw() {
         return this.#call('withdraw', []);
@@ -74,8 +94,11 @@ export class HuubClient {
         return this.#call('reset', []);
     }
 
-    /** A representative solution under the current stack. -> { feasible, outputs, fzn } | { error } */
-    solution() {
-        return this.#call('solution', []);
+    /**
+     * An example solution after the first `at` steps of the track (default: all),
+     * or a different one if `another`. -> { feasible, outputs, fzn, facetValues, chainValues, noOther? } | { error }
+     */
+    solution(at = null, another = false) {
+        return this.#call('solution', [at, another]);
     }
 }

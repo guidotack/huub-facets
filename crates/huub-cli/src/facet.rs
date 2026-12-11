@@ -43,7 +43,7 @@ use flatzinc_serde::FlatZinc;
 use huub::{
 	facet::{
 		Candidate, Chain, ChainReport, FacetReport, OpStats, RemovalBreakdown, Session, StackEntry,
-		Strategies, Strategy, WeighMethod, Weight,
+		Strategies, Strategy, TrackStep, WeighMethod, Weight,
 	},
 	lower::Lowerer,
 	model::deserialize::flatzinc::FznIdent,
@@ -399,9 +399,28 @@ impl FacetSession {
 		self.inner.assert_chain(label, le, value)
 	}
 
-	/// Withdraw the most recent assertion, restoring the cached reports.
+	/// Withdraw the most recent step (an activation or a drop), restoring the
+	/// cached reports.
 	fn withdraw(&mut self) -> Result<(), String> {
 		self.inner.withdraw()
+	}
+
+	/// The track position of the active step named `target`: a candidate index
+	/// for an activated facet, or a chain label for a chain bound.
+	fn active_step_named(&self, target: &str) -> Option<usize> {
+		let track = self.inner.track();
+		self.inner
+			.active_steps(track.len())
+			.into_iter()
+			.find(|&step| match track[step] {
+				TrackStep::Activate(StackEntry::Facet { index, .. }) => {
+					target.parse::<usize>().ok() == Some(index)
+				}
+				TrackStep::Activate(StackEntry::ChainBound { chain, .. }) => {
+					self.inner.chains()[chain].label == target
+				}
+				TrackStep::Drop { .. } => false,
+			})
 	}
 
 	/// Clear the whole assumption stack back to the empty-stack reports.
@@ -656,6 +675,29 @@ impl FacetSession {
 				.collect();
 			outputln!(out, "Stack (depth {}): {}", stack.len(), entries.join(", "));
 		}
+		// Once something has been dropped, the active assumptions no longer
+		// show the whole history, so print the track as well.
+		let track = self.inner.track();
+		if track
+			.iter()
+			.any(|step| matches!(step, TrackStep::Drop { .. }))
+		{
+			let steps: Vec<String> = track
+				.iter()
+				.map(|&step| match step {
+					TrackStep::Activate(entry) => self.describe_entry(entry),
+					TrackStep::Drop { step } => match track[step] {
+						TrackStep::Activate(entry) => {
+							format!("drop {}", self.describe_entry(entry))
+						}
+						TrackStep::Drop { .. } => {
+							unreachable!("a drop always targets an activation")
+						}
+					},
+				})
+				.collect();
+			outputln!(out, "Track ({} steps): {}", track.len(), steps.join(", "));
+		}
 		outputln!(out, "{} facets.", self.current().facets.len());
 	}
 
@@ -756,6 +798,11 @@ impl FacetSession {
 					report = StatKind::Step;
 				}
 			}
+			Some("drop") => {
+				if self.dispatch_drop(tokens, out) {
+					report = StatKind::Step;
+				}
+			}
 			Some("why") => self.print_removal(out),
 			Some("solution" | "sol") => self.print_solution(out),
 			Some("quit" | "exit") => return false,
@@ -772,6 +819,50 @@ impl FacetSession {
 			}
 		}
 		true
+	}
+
+	/// Handle the `drop <index>` / `drop <chain>` command: drop an active
+	/// facet or chain bound from the assumptions, appending a drop step to the
+	/// track. Unlike `withdraw`, any active step can be dropped, not only the
+	/// most recent one.
+	///
+	/// Returns whether the drop was applied, so the caller only reports
+	/// statistics for a step that actually recomputed.
+	fn dispatch_drop<'a>(
+		&mut self,
+		mut tokens: impl Iterator<Item = &'a str>,
+		out: &mut dyn Write,
+	) -> bool {
+		let Some(target) = tokens.next() else {
+			outputln!(out, "usage: drop <index> or drop <chain>");
+			return false;
+		};
+		let Some(step) = self.active_step_named(target) else {
+			outputln!(out, "“{target}” is not an active step; see 'status'.");
+			return false;
+		};
+		let TrackStep::Activate(entry) = self.inner.track()[step] else {
+			unreachable!("only activations are active steps")
+		};
+		match self.inner.drop_step(step) {
+			Ok(()) => {
+				let reopened = self
+					.inner
+					.removal_breakdown()
+					.map_or(0, |changes| changes.reopened.len());
+				outputln!(
+					out,
+					"Dropped {}: {} facets now ({reopened} reopened).",
+					self.describe_entry_verbose(entry),
+					self.current().facets.len()
+				);
+				true
+			}
+			Err(err) => {
+				outputln!(out, "{err}");
+				false
+			}
+		}
 	}
 
 	/// Handle the `weights [<index>...]` command: with no indices, weigh every
@@ -897,6 +988,22 @@ impl FacetSession {
 	/// Explain the most recent assertion: the facets it removed, grouped by why
 	/// each one left the set (now cautious, now non-brave, or undetermined).
 	fn print_removal(&self, out: &mut dyn Write) {
+		let track = self.inner.track();
+		if let (Some(&TrackStep::Drop { step }), Some(changes)) =
+			(track.last(), self.inner.removal_breakdown())
+		{
+			let TrackStep::Activate(entry) = track[step] else {
+				unreachable!("a drop always targets an activation")
+			};
+			outputln!(
+				out,
+				"Most recent step: drop {} ({} facets reopened).",
+				self.describe_entry_verbose(entry),
+				changes.reopened.len()
+			);
+			self.print_removed_group(out, "open again", &changes.reopened);
+			return;
+		}
 		let (Some(&entry), Some(breakdown)) =
 			(self.inner.stack().last(), self.inner.removal_breakdown())
 		else {
@@ -985,7 +1092,14 @@ fn print_help(out: &mut dyn Write) {
 		out,
 		"  solution                print a representative solution for the current assumptions"
 	);
-	outputln!(out, "  withdraw                undo the last assertion");
+	outputln!(
+		out,
+		"  drop <index|chain>      drop an active facet or chain bound (any step, not only the last)"
+	);
+	outputln!(
+		out,
+		"  withdraw                undo the last step (an assertion or a drop)"
+	);
 	outputln!(out, "  reset                   clear the assumption stack");
 	outputln!(
 		out,
@@ -1278,6 +1392,34 @@ mod tests {
 			out.contains("now forced false (non-brave): [2] screen4k, [5] premium"),
 			"{out}"
 		);
+	}
+
+	#[test]
+	fn repl_drop_removes_an_earlier_step() {
+		let mut session = laptop_session();
+		let script = "assert 3 true\nassert 0 true\ndrop 3\nwhy\nstatus\ndrop 3\nquit\n";
+		let mut out = Vec::new();
+		session
+			.run_repl(Cursor::new(script), false, &mut out)
+			.unwrap();
+		let out = String::from_utf8(out).unwrap();
+
+		// Dropping the first assertion (not the last) reopens the 2 TB SSD.
+		assert!(out.contains("Dropped [3] ssd2tb = true:"), "{out}");
+		assert!(
+			out.contains("Most recent step: drop [3] ssd2tb = true"),
+			"{out}"
+		);
+		assert!(out.contains("open again: "), "{out}");
+		assert!(out.contains("[3] ssd2tb"), "{out}");
+		assert!(out.contains("Stack (depth 1): gpu=true"), "{out}");
+		assert!(
+			out.contains("Track (3 steps): ssd2tb=true, gpu=true, drop ssd2tb=true"),
+			"{out}"
+		);
+		// A dropped step cannot be dropped again.
+		assert!(out.contains("“3” is not an active step"), "{out}");
+		assert!(session.current().facets.contains(&SSD2TB));
 	}
 
 	#[test]

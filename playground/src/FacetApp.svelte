@@ -9,7 +9,7 @@
     // `ide/vis.mzn` visualisations work exactly like the real playground.
     import { onMount, tick } from 'svelte';
     import Fa from 'svelte-fa';
-    import { faPlay } from '@fortawesome/free-solid-svg-icons';
+    import { faPlay, faRotateRight } from '@fortawesome/free-solid-svg-icons';
     import { EditorState } from '@codemirror/state';
 
     import Editor from './lib/Editor.svelte';
@@ -205,6 +205,9 @@
         // The example solution currently shown: the value of every candidate
         // (`facetValues`) and chain quantity (`chainValues`) in it.
         witness: null,
+        // The redirection being looked at: the literal { index, value } and,
+        // once found, the engine's { options, possible, impossible }.
+        redirect: null,
     };
 
     let facetPanel;
@@ -216,8 +219,30 @@
     let output = [];
     let visualisation;
     let hasVisualisation = false;
-    // How many assumptions the example solution shown satisfies (its caption).
-    let witnessAssumptions = 0;
+    // The caption of the example solution shown: which point of the track it
+    // belongs to.
+    let witnessNote = '';
+
+    // The number of active steps after the first `at` steps of the track.
+    function activeCount(state, at) {
+        return (state.track || []).filter(
+            (s) =>
+                s.kind !== 'drop' &&
+                s.step < at &&
+                !(s.droppedBy != null && s.droppedBy < at),
+        ).length;
+    }
+
+    function describeWitness(state) {
+        const n = activeCount(state, state.at);
+        const steps = `${n} active step${n === 1 ? '' : 's'}`;
+        if (state.at < state.length) {
+            return `at step ${state.at} of ${state.length} (rolled back) — satisfies the ${steps} up to there`;
+        }
+        return n === 0
+            ? '— one of the solutions of the model'
+            : `— one of the solutions satisfying the ${steps} of your track`;
+    }
     let activeTab = 'output'; // the Output/Visualisation column: 'output' | 'visualisation'
     // The tab the user picked explicitly for the current project, if any. A
     // model with a visualisation opens on it unless the user chose Output.
@@ -286,6 +311,7 @@
         app.descriptions = new Map();
         app.ozn = null;
         app.witness = null;
+        app.redirect = null;
         if (visualisation) visualisation.reset();
         hasVisualisation = false;
         activeTab = 'output';
@@ -413,9 +439,21 @@
     // Re-solve under the current assumptions and render the witness through the
     // model's output stage. Routes the normal output to the Output pane and any
     // mzn_vis_* sections to the Visualisation pane.
-    async function refreshSolution() {
+    // Show the example solution for the point of the track in view (the end,
+    // or the rolled-back point); with `another`, a different one.
+    async function refreshSolution(another = false) {
         if (!app.ozn) return;
-        const res = await app.client.solution();
+        const st = app.state;
+        const at = st && st.track && st.at < st.length ? st.at : null;
+        const res = await app.client.solution(at, another);
+        if (another && res && res.noOther) {
+            app.message = {
+                text: 'No other example solution differs in the open properties.',
+                kind: 'info',
+            };
+            refreshPanel();
+            return;
+        }
         const run = output[output.length - 1] || { files: [], output: [] };
         // Replace the previous solution display so the pane shows the *current*
         // witness rather than accumulating one per assertion.
@@ -436,7 +474,7 @@
             facetValues: res.facetValues,
             chainValues: res.chainValues,
         };
-        witnessAssumptions = app.stack.length;
+        witnessNote = st && st.track ? describeWitness(st) : '';
         refreshPanel();
         const rendered = await MiniZinc.render({
             ozn: app.ozn,
@@ -488,54 +526,81 @@
         app.message = null;
         app.state = stateObj;
         app.weights = null;
+        app.redirect = null;
         refreshPanel();
         await refreshSolution();
+    }
+
+    // Report an engine error in the panel; returns whether there was one.
+    function failed(res) {
+        if (res && res.error) {
+            app.message = { text: res.error, kind: 'error' };
+            return true;
+        }
+        return false;
     }
 
     const handlers = {
         onAssert: (index, value) =>
             withBusy(async () => {
-                const label = currentLabel(index);
                 const res = await app.client.assert(index, value);
-                if (res.error) {
-                    app.message = { text: res.error, kind: 'error' };
-                    return;
-                }
-                app.stack.push({
-                    kind: 'facet',
-                    index,
-                    label,
-                    value,
-                    removed: res.removed,
-                });
-                await afterMutation(res.state);
+                if (!failed(res)) await afterMutation(res.state);
             }),
         onAssertChain: (label, le, threshold) =>
             withBusy(async () => {
                 const res = await app.client.assertChain(label, le, threshold);
-                if (res.error) {
-                    app.message = { text: res.error, kind: 'error' };
-                    return;
-                }
-                app.stack.push({ kind: 'chain', label, le, threshold, removed: res.removed });
-                await afterMutation(res.state);
+                if (!failed(res)) await afterMutation(res.state);
+            }),
+        // Drop an active step: appends a drop step to the track.
+        onDrop: (step) =>
+            withBusy(async () => {
+                const res = await app.client.drop(step);
+                if (!failed(res)) await afterMutation(res.state);
+            }),
+        // View the state after the first `at` steps (read-only unless at the end).
+        onRollback: (at) =>
+            withBusy(async () => {
+                const end = at >= app.state.length;
+                const res = await app.client.list(end ? null : at);
+                if (failed(res)) return;
+                await afterMutation(res);
+            }),
+        // Drop all steps after the first `length` (the rolled-back point).
+        onTruncate: (length) =>
+            withBusy(async () => {
+                const res = await app.client.truncate(length);
+                if (!failed(res)) await afterMutation(res.state);
             }),
         onWithdraw: () =>
             withBusy(async () => {
                 const res = await app.client.withdraw();
-                if (res.error) {
-                    app.message = { text: res.error, kind: 'error' };
-                    return;
-                }
-                app.stack.pop();
-                await afterMutation(res.state);
+                if (!failed(res)) await afterMutation(res.state);
             }),
         onReset: () =>
             withBusy(async () => {
                 const res = await app.client.reset();
-                app.stack = [];
                 await afterMutation(res.state);
             }),
+        // Find the minimal sets of steps to drop so the literal becomes possible.
+        onRedirections: (index, value) =>
+            withBusy(async () => {
+                app.redirect = { index, value, loading: true };
+                refreshPanel();
+                const res = await app.client.redirections(index, value);
+                app.redirect =
+                    res && res.error
+                        ? { index, value, error: res.error }
+                        : { index, value, result: res };
+            }),
+        onRedirect: (drops, index, value) =>
+            withBusy(async () => {
+                const res = await app.client.redirect(drops, index, value);
+                if (!failed(res)) await afterMutation(res.state);
+            }),
+        onCancelRedirect: () => {
+            app.redirect = null;
+            refreshPanel();
+        },
         onComputeWeights: () =>
             withBusy(async () => {
                 app.weighing = true;
@@ -695,13 +760,18 @@
                                     single={true}
                                     on:solve={visReSolve}
                                 >
-                                    <span slot="caption">
+                                    <span slot="caption" class="witness-caption">
                                         <strong>Example solution</strong>
-                                        <span class="witness-note">
-                                            {witnessAssumptions === 0
-                                                ? '— one of the solutions of the model'
-                                                : `— one of the solutions satisfying your ${witnessAssumptions} assumption${witnessAssumptions === 1 ? '' : 's'}`}
-                                        </span>
+                                        <span class="witness-note">{witnessNote}</span>
+                                        <button
+                                            class="button is-small is-white another"
+                                            title="Show a different example solution. The track stays the same: the new example satisfies the same steps but resolves some open property the other way."
+                                            disabled={busy}
+                                            on:click={() =>
+                                                withBusy(() => refreshSolution(true))}
+                                        >
+                                            <span class="icon"><Fa icon={faRotateRight} /></span>
+                                        </button>
                                     </span>
                                 </Visualisation>
                             </div>
@@ -756,6 +826,15 @@
 <style>
     .witness-note {
         color: #6b7280;
+    }
+    .witness-caption {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        width: 100%;
+    }
+    .witness-caption .another {
+        margin-left: auto;
     }
     .mzn-playground,
     .mzn-playground-wrapper {

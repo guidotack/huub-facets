@@ -5,15 +5,23 @@
 // (the assumption stack with each entry's recorded consequences, the optional
 // inline weights). All mutations go back through `handlers`.
 //
-// The Characteristics box has three panes:
+// The Properties box has three panes:
 //   Open             — the current facets, each with true/false buttons and
 //                      (when toggled on) its both-polarity weight inline;
-//   Your assumptions — every decision the user made (facet asserts AND chain
-//                      bounds), in stack order, each with the facets it forced
-//                      nested directly beneath it; only the most-recent is
-//                      retractable (LIFO);
-//   Global forced    — what the model forces on its own (the empty-stack
+//   Track            — every step of the track (activations, interval bounds
+//                      and drops), in order, each with what it changed nested
+//                      beneath it. Any active step can be dropped, which appends
+//                      a drop step. A rollback bar views the state at any
+//                      earlier point (later steps greyed out, read-only), and
+//                      can drop all later steps. When the engine provides no
+//                      track (`state.track`), the pane falls back to the
+//                      client-side assumption list (`app.stack`, LIFO);
+//   Global forced    — what the model forces on its own (the empty-track
 //                      consequences), independent of any user choice.
+//
+// A property one of the user's steps forced can be redirected: the panel asks
+// for the minimal sets of steps to drop so that its other value is possible
+// (`app.redirect`, filled by the handlers) and offers each as one action.
 // Moves between panes animate with a FLIP transition keyed by candidate index.
 //
 // When the app supplies `app.witness` (the example solution currently shown,
@@ -76,17 +84,76 @@ function paneHead(title, sub, action) {
   );
 }
 
-// A forced characteristic (a consequence). Shown nested under the assumption that
-// caused it, or at the top level of the Global-forced pane.
-function forcedItem(app, e, cls, { nested } = {}) {
-  const dir = cls === "ForcedTrue" ? "→ true" : cls === "ForcedFalse" ? "→ false" : "undetermined";
-  const tone = cls === "ForcedTrue" ? "is-true" : cls === "ForcedFalse" ? "is-false" : "is-undet";
-  return h(
+// A forced property (a consequence). Shown nested under the step that caused
+// it, or at the top level of the Global-forced pane. With `handlers` and
+// `redirectable`, it offers to find the steps to drop so that its other value
+// becomes possible.
+function forcedItem(app, e, cls, { nested, handlers, redirectable, global } = {}) {
+  const dir = cls === "ForcedTrue" ? "→ true" : cls === "ForcedFalse" ? "→ false" : cls === "Reopened" ? "→ open" : "undetermined";
+  const tone = cls === "ForcedTrue" ? "is-true" : cls === "ForcedFalse" ? "is-false" : cls === "Reopened" ? "is-open" : "is-undet";
+  const controls = [];
+  const wanted = cls === "ForcedTrue" ? false : true;
+  if (redirectable) {
+    controls.push(
+      h(
+        "button",
+        {
+          class: "redirect",
+          title: `find which of your steps to drop so that ${e.label} can be ${wanted}`,
+          disabled: app.busy,
+          onClick: () => handlers.onRedirections(e.index, wanted),
+        },
+        `make ${wanted}`,
+      ),
+    );
+  }
+  controls.push(h("span", { class: `val val-forced ${tone}`, title: global ? "forced by the model itself: no step can change this" : null }, dir));
+  const item = h(
     "div",
-    { class: `char-item forced ${nested ? "is-nested" : ""}`, "data-index": String(e.index) },
+    { class: `char-item forced ${nested ? "is-nested" : ""}`, "data-index": nested ? null : String(e.index) },
     itemText(app, e.label),
-    h("div", { class: "char-controls" }, h("span", { class: `val val-forced ${tone}` }, dir)),
+    h("div", { class: "char-controls" }, ...controls),
   );
+  const box = redirectable && app.redirect && app.redirect.index === e.index ? redirectBox(app, e, handlers) : null;
+  return box ? h("div", { class: "redirect-wrap" }, item, box) : item;
+}
+
+// A step as a short text, e.g. "use_v3 = false" or "cost ≤ 26".
+function stepText(e) {
+  if (e.kind === "bound") return `${e.chain} ${e.le ? "≤" : "≥"} ${e.threshold}`;
+  return `${e.label} = ${e.value}`;
+}
+
+// The redirection options for one forced property: each is a minimal set of
+// steps to drop, offered as one action.
+function redirectBox(app, e, handlers) {
+  const r = app.redirect;
+  const body = [];
+  if (r.loading) {
+    body.push(h("div", { class: "muted" }, "searching for the steps to drop…"));
+  } else if (r.error) {
+    body.push(h("div", { class: "muted" }, r.error));
+  } else if (r.result && r.result.impossible) {
+    body.push(h("div", { class: "muted" }, `No set of your steps can be dropped to make ${e.label} = ${r.value} possible.`));
+  } else if (r.result) {
+    body.push(h("div", { class: "redirect-head" }, `To make ${e.label} = ${r.value} possible, drop:`));
+    for (const option of r.result.options) {
+      body.push(
+        h(
+          "button",
+          {
+            class: "redirect-option",
+            disabled: app.busy,
+            title: `drop ${option.steps.map(stepText).join(" and ")}, then activate ${e.label} = ${r.value}`,
+            onClick: () => handlers.onRedirect(option.drops, e.index, r.value),
+          },
+          option.steps.map((st) => `${st.step + 1}. ${stepText(st)}`).join(", "),
+        ),
+      );
+    }
+  }
+  body.push(h("button", { class: "redirect-cancel", onClick: handlers.onCancelRedirect }, "cancel"));
+  return h("div", { class: "redirect-box" }, ...body);
 }
 
 // The both-polarity weight of one open facet, shown inline when weights are on.
@@ -112,15 +179,15 @@ function witnessValue(app, index) {
   return values ? values[index] : undefined;
 }
 
-function openItem(app, c, handlers, maxTrue) {
+function openItem(app, c, handlers, maxTrue, readOnly) {
   const controls = [];
   if (app.weights || app.weighing) controls.push(weightCell(app, c.index, maxTrue));
   const shown = witnessValue(app, c.index);
   const mark = (value) => (shown === value ? " in-witness" : "");
   const tip = (value) => `assume this is ${value}` + (shown === value ? " (the example solution has this value)" : "");
   controls.push(
-    h("button", { class: "assert-true" + mark(true), title: tip(true), disabled: app.busy, onClick: () => handlers.onAssert(c.index, true) }, "true"),
-    h("button", { class: "assert-false" + mark(false), title: tip(false), disabled: app.busy, onClick: () => handlers.onAssert(c.index, false) }, "false"),
+    h("button", { class: "assert-true" + mark(true), title: tip(true), disabled: app.busy || readOnly, onClick: () => handlers.onAssert(c.index, true) }, "true"),
+    h("button", { class: "assert-false" + mark(false), title: tip(false), disabled: app.busy || readOnly, onClick: () => handlers.onAssert(c.index, false) }, "false"),
   );
   return h("div", { class: "char-item open", "data-index": String(c.index) }, itemText(app, c.label), h("div", { class: "char-controls" }, ...controls));
 }
@@ -167,39 +234,209 @@ function assumptionBlock(app, entry, removable, handlers) {
   return h("div", { class: "assume-block" }, head, cons.length ? h("div", { class: "consequences" }, ...cons) : null);
 }
 
+// --- The track ---
+
+// Whether the view is rolled back to an earlier point of the track.
+function rolledBack(app) {
+  const st = app.state;
+  return st.track != null && st.at < st.length;
+}
+
+// For every property currently forced by one of the user's steps (not by the
+// model alone), the most recent step whose changes record it: the place to
+// offer a redirection.
+function redirectionSites(app) {
+  const sites = new Map();
+  if (rolledBack(app)) return sites;
+  const global = new Set((app.baseForced || []).map((e) => e.index));
+  const forced = new Map(app.state.forced.filter((e) => e.class === "ForcedTrue" || e.class === "ForcedFalse").map((e) => [e.index, e.class]));
+  app.state.track.forEach((step) => {
+    for (const [cls, group] of [
+      ["ForcedTrue", step.changes.cautious],
+      ["ForcedFalse", step.changes.nonBrave],
+    ]) {
+      for (const e of group) {
+        if (!global.has(e.index) && forced.get(e.index) === cls) sites.set(e.index, step.step);
+      }
+    }
+  });
+  return sites;
+}
+
+// The properties a step changed, nested beneath it.
+function stepConsequences(app, step, handlers, sites) {
+  const own = step.kind === "activate" ? step.index : null;
+  const items = [];
+  const c = step.changes;
+  for (const [cls, group] of [
+    ["ForcedTrue", c.cautious],
+    ["ForcedFalse", c.nonBrave],
+    ["Undetermined", c.undetermined],
+    ["Reopened", c.reopened],
+  ]) {
+    for (const e of group || []) {
+      if (e.index === own && cls !== "Reopened") continue;
+      items.push(forcedItem(app, e, cls, { nested: true, handlers, redirectable: sites.get(e.index) === step.step }));
+    }
+  }
+  return items;
+}
+
+// One step of the track: its number (click to roll back to just after it), its
+// description, a drop button while it is active, and what it changed.
+function trackStep(app, step, handlers, sites) {
+  const view = app.state.at;
+  const later = step.step >= view;
+  const droppedInView = step.droppedBy != null && step.droppedBy < view;
+  let main;
+  if (step.kind === "drop") {
+    main = h(
+      "div",
+      { class: "char-item assumed is-drop" },
+      h("div", { class: "char-text" }, h("span", { class: "drop-tag" }, "drop"), h("code", null, stepText(step.of))),
+      h("div", { class: "char-controls" }),
+    );
+  } else {
+    const isFacet = step.kind === "activate";
+    const valText = isFacet ? `= ${step.value}` : `${step.le ? "≤" : "≥"} ${step.threshold}`;
+    const valCls = isFacet ? (step.value ? "is-true" : "is-false") : "is-bound";
+    const canDrop = !rolledBack(app) && step.active;
+    main = h(
+      "div",
+      { class: "char-item assumed", "data-index": isFacet && !later && !droppedInView ? String(step.index) : null },
+      itemText(app, isFacet ? step.label : step.chain),
+      h(
+        "div",
+        { class: "char-controls" },
+        droppedInView ? h("span", { class: "dropped-note muted" }, `dropped in step ${step.droppedBy + 1}`) : null,
+        h("span", { class: `val val-set ${valCls}` }, valText),
+        canDrop ? h("button", { class: "undo", title: `drop this step (adds “drop ${stepText(step)}” to the track)`, disabled: app.busy, onClick: () => handlers.onDrop(step.step) }, "×") : null,
+      ),
+    );
+  }
+  const cons = stepConsequences(app, step, handlers, sites);
+  return h(
+    "div",
+    { class: `track-step${later ? " is-later" : ""}${droppedInView ? " is-dropped" : ""}`, "data-step": String(step.step) },
+    h("button", { class: "step-no", title: later ? "roll forward to just after this step" : "roll back to just after this step", disabled: app.busy, onClick: () => handlers.onRollback(step.step + 1) }, String(step.step + 1)),
+    h("div", { class: "track-main" }, main, cons.length ? h("div", { class: "consequences" }, ...cons) : null),
+  );
+}
+
+// The rollback bar: it sits after the last step in view and can be dragged
+// along the track. While rolled back it offers to drop all later steps.
+function rollbackBar(app, handlers) {
+  const { at, length } = app.state;
+  const back = at < length;
+  const bar = h(
+    "div",
+    { class: `rollback-bar${back ? " is-back" : ""}`, title: "drag along the track to view an earlier point" },
+    h("span", { class: "rollback-grip" }),
+    h("span", { class: "rollback-label" }, back ? `viewing step ${at} of ${length} — read-only` : "end of track"),
+    back ? h("button", { class: "pane-action", disabled: app.busy, onClick: () => handlers.onTruncate(at), title: "remove every step after this point from the track" }, "Drop all later steps") : null,
+    back ? h("button", { class: "pane-action", disabled: app.busy, onClick: () => handlers.onRollback(length) }, "Back to end") : null,
+  );
+  bar.addEventListener("pointerdown", (ev) => {
+    if (ev.target.closest("button") || app.busy) return;
+    ev.preventDefault();
+    const pane = bar.closest(".track-body");
+    const rows = [...pane.querySelectorAll(".track-step")];
+    let position = at;
+    const preview = (clientY) => {
+      position = rows.filter((r) => {
+        const b = r.getBoundingClientRect();
+        return clientY > b.top + b.height / 2;
+      }).length;
+      rows.forEach((r, i) => r.classList.toggle("is-later", i >= position));
+      const anchor = rows[position - 1];
+      if (anchor) anchor.after(bar);
+      else pane.prepend(bar);
+    };
+    // Listen on the document rather than capturing the pointer on the bar:
+    // the preview moves the bar within the track, which would release a
+    // capture.
+    bar.classList.add("is-dragging");
+    const move = (e) => preview(e.clientY);
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      bar.classList.remove("is-dragging");
+      if (position !== at) handlers.onRollback(position);
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  });
+  return bar;
+}
+
+function trackPane(app, handlers) {
+  const st = app.state;
+  const back = rolledBack(app);
+  const resetBtn = h("button", { class: "pane-action", title: "remove every step from the track", disabled: app.busy || back || st.length === 0, onClick: handlers.onReset }, "Reset");
+  const sites = redirectionSites(app);
+  const rows = st.track.map((step) => trackStep(app, step, handlers, sites));
+  const body = [];
+  if (rows.length === 0) {
+    body.push(h("div", { class: "pane-empty muted" }, "activate an open property with true / false; your steps appear here"));
+  } else {
+    rows.forEach((row, i) => {
+      if (i === st.at) body.push(rollbackBar(app, handlers));
+      body.push(row);
+    });
+    if (st.at === rows.length) body.push(rollbackBar(app, handlers));
+  }
+  return h(
+    "div",
+    { class: "pane" },
+    paneHead("Track", st.length ? `${st.length} step${st.length === 1 ? "" : "s"}` : null, resetBtn),
+    h("div", { class: "pane-body track-body" }, ...body),
+  );
+}
+
+// The client-side assumption list, for front-ends whose engine reports no track.
+function assumptionPane(app, handlers) {
+  const resetBtn = h("button", { class: "pane-action", title: "clear all assumptions", disabled: app.busy || app.stack.length === 0, onClick: handlers.onReset }, "Reset");
+  const topIndex = app.stack.length - 1;
+  return pane(
+    paneHead("Your assumptions", app.stack.length ? `${app.stack.length} set` : null, resetBtn),
+    app.stack.map((entry, i) => assumptionBlock(app, entry, i === topIndex, handlers)),
+    "press true / false on an open property to assume it",
+  );
+}
+
 function renderCharacteristics(app, handlers) {
   const maxTrue = app.weights ? Math.max(0, ...[...app.weights.values()].map((w) => (typeof w.true === "number" ? w.true : 0))) : 0;
+  const hasTrack = app.state.track != null;
+  const back = hasTrack && rolledBack(app);
 
   // Weights are costly (O(|facets|^2) solves), so they are computed on demand and
   // cleared on any change — never recomputed automatically.
   const weightsBtn = h(
     "button",
-    { class: "pane-action", disabled: app.busy, onClick: handlers.onComputeWeights, title: "compute how many other facets asserting each would remove (true / false)" },
+    { class: "pane-action", disabled: app.busy || back, onClick: handlers.onComputeWeights, title: "compute how many other facets asserting each would remove (true / false)" },
     app.weighing ? "Computing…" : "Compute weights",
   );
-  const openItems = app.state.facets.map((f) => openItem(app, f, handlers, maxTrue));
+  const openItems = app.state.facets.map((f) => openItem(app, f, handlers, maxTrue, back));
   if (openItems.length && app.witness && app.witness.facetValues) {
     openItems.push(
       h("div", { class: "witness-legend muted" }, h("span", { class: "witness-dot" }), "the value in the example solution shown — either choice is still possible"),
     );
   }
-  const openPane = pane(paneHead("Open", "you can still decide these", weightsBtn), openItems, "no open characteristics — everything is decided or forced");
-
-  const resetBtn = h("button", { class: "pane-action", title: "clear all assumptions", disabled: app.busy || app.stack.length === 0, onClick: handlers.onReset }, "Reset");
-  const topIndex = app.stack.length - 1;
-  const assumePane = pane(
-    paneHead("Your assumptions", app.stack.length ? `${app.stack.length} set` : null, resetBtn),
-    app.stack.map((entry, i) => assumptionBlock(app, entry, i === topIndex, handlers)),
-    "press true / false on an open characteristic to assume it",
+  const openPane = pane(
+    paneHead("Open", back ? "read-only while rolled back" : "you can still decide these", weightsBtn),
+    openItems,
+    "no open properties — everything is decided or forced",
   );
+
+  const middle = hasTrack ? trackPane(app, handlers) : assumptionPane(app, handlers);
 
   const globalPane = pane(
     paneHead("Global forced", "forced by the model itself"),
-    (app.baseForced || []).map((e) => forcedItem(app, e, e.class)),
+    (app.baseForced || []).map((e) => forcedItem(app, e, e.class, { global: true })),
     "nothing forced by the model",
   );
 
-  return section("Characteristics", h("div", { class: "panes" }, openPane, assumePane, globalPane));
+  return section("Properties", h("div", { class: "panes" }, openPane, middle, globalPane));
 }
 
 // --- Chains (quantity number lines + bound controls) ---
@@ -252,12 +489,13 @@ function renderChains(app, handlers) {
 
     const [lo0, hi0] = app.initialRanges[chain.label] || [0, 0];
     if (hi0 > lo0) {
-      const dir = h("select", { class: "chain-dir", disabled: app.busy }, h("option", { value: "le" }, "≤"), h("option", { value: "ge" }, "≥"));
+      const back = app.state.track != null && rolledBack(app);
+      const dir = h("select", { class: "chain-dir", disabled: app.busy || back }, h("option", { value: "le" }, "≤"), h("option", { value: "ge" }, "≥"));
       const mid = Math.round((lo0 + hi0) / 2);
-      const slider = h("input", { type: "range", min: String(lo0), max: String(hi0), value: String(mid), class: "chain-slider", disabled: app.busy });
+      const slider = h("input", { type: "range", min: String(lo0), max: String(hi0), value: String(mid), class: "chain-slider", disabled: app.busy || back });
       const valOut = h("output", { class: "chain-value" }, String(mid));
       slider.addEventListener("input", () => (valOut.textContent = slider.value));
-      const apply = h("button", { class: "chain-apply", disabled: app.busy, onClick: () => handlers.onAssertChain(chain.label, dir.value === "le", Number(slider.value)) }, "Apply");
+      const apply = h("button", { class: "chain-apply", disabled: app.busy || back, onClick: () => handlers.onAssertChain(chain.label, dir.value === "le", Number(slider.value)) }, "Apply");
       card.appendChild(h("div", { class: "row gap chain-controls" }, dir, slider, valOut, apply));
     }
     body.push(card);

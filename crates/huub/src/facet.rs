@@ -201,7 +201,9 @@
 mod session;
 mod weigh;
 
-pub use session::{OpStats, RemovalBreakdown, Session, SessionStats, StackEntry, Strategies};
+pub use session::{
+	OpStats, RemovalBreakdown, Session, SessionStats, StackEntry, Strategies, TrackStep,
+};
 pub use weigh::weigh_facets_together;
 
 use crate::{

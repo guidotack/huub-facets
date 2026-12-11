@@ -2,47 +2,53 @@
 //! front-end (the `huub facet` CLI and the WebAssembly bindings).
 //!
 //! [`Session`] owns one persistent [`Solver`] together with the candidate set,
-//! the facet chains, an assumption stack the caller grows by asserting facets
-//! or chain bounds, and a per-depth cache of the computed [`FacetReport`]s and
-//! [`ChainReport`]s. Growing the stack recomputes the reports incrementally and
-//! caches them at the new depth; withdrawing an assertion is a cache pop with
-//! no solving. All classification is delegated to the functions in the parent
-//! [`facet`](crate::facet) module; this type only sequences them and validates
-//! the assertions a caller is allowed to make.
+//! the facet chains, a *track* of navigation steps the caller extends by
+//! activating facets or chain bounds and by dropping earlier activations, and a
+//! per-step cache of the computed [`FacetReport`]s and [`ChainReport`]s. Every
+//! step recomputes the reports incrementally and caches them, so any earlier
+//! point on the track can be inspected without solving, and truncating the
+//! track is a cache pop. All classification is delegated to the functions in
+//! the parent [`facet`](crate::facet) module; this type only sequences them and
+//! validates the steps a caller is allowed to take.
 //!
 //! # Relation to the paper
 //!
-//! The assumption stack is the *track* `δ = ⟨f_1, …, f_m⟩` of *Faceted
-//! Navigation for Constraint Programming* (§"Facets for CSPs"), and the
-//! instance it induces, `I^δ = I ∪ n(f_1) ∪ … ∪ n(f_m)`, is the model under
-//! those assumptions. The correspondence runs through the whole type:
+//! The [`TrackStep`]s are the *track* `δ` of *Faceted Navigation for
+//! Constraint Programming* (§"Tracks and Redirections"): a sequence of
+//! activation steps and `drop(f)` steps. The activations not dropped later are
+//! `active(δ)`, and the instance they induce, `I^δ`, is the model under those
+//! assumptions. The correspondence runs through the whole type:
 //!
-//! - [`Session::assert`] and [`Session::assert_chain`] are navigation steps,
-//!   extending `δ` to `⟨δ, f⟩`. Both refuse anything that is not a current
-//!   facet, so by Thm. 7 (Thm. 14 for a chain bound) the new instance is
-//!   satisfiable without a check: the stack only ever holds a *safe* track, one
-//!   of the paper's `Δ_s^I`.
-//! - [`Session::withdraw`] takes one step back along `δ`, and
-//!   [`Session::reset`] returns to the empty track `ε`. A *redirection* — one
-//!   of the paper's `R(δ, f)`, dropping earlier steps to make an unavailable
-//!   facet available again — is a caller-level sequence of withdrawals; the
-//!   session provides the primitive, not the search for which steps to undo.
-//!   Both are cache pops that cost no solving, which is what makes revising a
-//!   decision cheap.
+//! - [`Session::assert`] and [`Session::assert_chain`] are activation steps,
+//!   extending `δ` to `δ·f`. Both refuse anything that is not a current facet,
+//!   so the new instance is satisfiable without a check.
+//! - [`Session::drop_step`] is a `drop(f)` step: it removes an active facet
+//!   from `active(δ)` and appends the drop to the track. Removing a constraint
+//!   can only enlarge the solution set, so the track stays safe: the session
+//!   only ever holds a track in the paper's `Δ_s^I`.
+//! - [`Session::redirections`] computes `R(δ, f)`, the `⊆`-minimal sets of
+//!   active facets to drop so that an unavailable literal `f` becomes
+//!   available, and [`Session::redirect`] takes one of them: `δ·drop(D)·f`.
+//! - [`Session::truncate`] cuts the track back to an earlier point (dropping
+//!   all later steps), [`Session::withdraw`] removes the last step, and
+//!   [`Session::reset`] returns to the empty track `ε`. All three are cache
+//!   pops that cost no solving.
 //! - [`Session::weigh`] computes the facet-counting weight `ω_{#F}` (Def. 9,
 //!   Def. 10) of the available facets under the current `δ`, in the
 //!   candidate-counted convention of [`Weight`](super::Weight).
 //!
-//! The report cache is what keeps a step incremental: `reports[d]` holds the
-//! facets of `I^δ` for the first `d` steps of `δ`, so a step re-probes only the
-//! previous facet set (monotonicity) and a withdrawal re-probes nothing.
+//! The report cache is what keeps a step incremental: `reports[k]` holds the
+//! facets of `I^δ` for the first `k` steps of `δ`. An activation re-probes
+//! only the previous facet set (monotonicity); a drop re-probes the facets of
+//! the latest earlier point whose active set it contains; and inspecting or
+//! truncating to an earlier point re-probes nothing.
 //!
 //! The session deliberately carries *no* presentation state — no output stream,
 //! no FlatZinc instance, no value formatting. A front-end pairs a `Session`
 //! with whatever rendering context it needs (a terminal writer, a JSON
 //! serializer) and reads the session's reports to display them. Solutions are
-//! delivered through [`Session::solve_current`], which hands the caller a
-//! [`Solution`] to read out however it likes.
+//! delivered through [`Session::solve_current`] and [`Session::solve_at`],
+//! which hand the caller a [`Solution`] to read out however it likes.
 
 use std::time::{Duration, Instant};
 
@@ -84,6 +90,21 @@ pub enum StackEntry {
 	},
 }
 
+/// One step of the track: activating a facet or chain bound, or dropping an
+/// earlier activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrackStep {
+	/// An activation: the entry is added to the active assumptions.
+	Activate(StackEntry),
+	/// `drop(f)`: the activation at this position of the track is removed from
+	/// the active assumptions. The track keeps the activation itself, so every
+	/// earlier point of the track can still be inspected.
+	Drop {
+		/// The position in [`Session::track`] of the dropped activation.
+		step: usize,
+	},
+}
+
 /// The facets an assertion removed, partitioned by *why* each one left the set.
 ///
 /// A facet stops being a facet for one of two definite reasons — it becomes
@@ -99,6 +120,9 @@ pub struct RemovalBreakdown {
 	pub non_brave: Vec<usize>,
 	/// Facets a time-limited re-probe could not decide.
 	pub undetermined: Vec<usize>,
+	/// Candidates that are facets again after the step: only a drop step, which
+	/// enlarges the solution set, can reopen a facet.
+	pub reopened: Vec<usize>,
 }
 
 impl RemovalBreakdown {
@@ -235,14 +259,15 @@ pub struct Session {
 	/// The facet chains (threshold encodings of integer quantities) declared
 	/// with `huub_facet_chain`, indexed by the positions used throughout.
 	chains: Vec<Chain>,
-	/// The asserted facets and chain bounds, in the order they were pushed.
-	stack: Vec<StackEntry>,
-	/// The cached facet report at each stack depth; `reports[d]` corresponds to
-	/// the first `d` entries of `stack`. Always holds at least the empty-stack
-	/// report, so `reports.last()` is the current report.
+	/// The navigation steps (activations and drops), in the order they were
+	/// taken.
+	track: Vec<TrackStep>,
+	/// The cached facet report after each prefix of the track; `reports[k]`
+	/// corresponds to the first `k` steps. Always holds at least the
+	/// empty-track report, so `reports.last()` is the current report.
 	reports: Vec<FacetReport>,
-	/// The cached chain reports at each stack depth, parallel to `reports`:
-	/// `chain_reports[d][c]` resolves chain `c` after the first `d` assertions.
+	/// The cached chain reports after each prefix of the track, parallel to
+	/// `reports`: `chain_reports[k][c]` resolves chain `c` after `k` steps.
 	chain_reports: Vec<Vec<ChainReport>>,
 	/// Which classification strategy each operation uses.
 	strategies: Strategies,
@@ -323,7 +348,7 @@ impl Session {
 			solver,
 			candidates,
 			chains,
-			stack: Vec::new(),
+			track: Vec::new(),
 			reports: vec![report],
 			chain_reports: vec![chain_report],
 			strategies,
@@ -356,9 +381,46 @@ impl Session {
 		&self.chains
 	}
 
-	/// The assumption stack, in the order entries were pushed.
-	pub fn stack(&self) -> &[StackEntry] {
-		&self.stack
+	/// The track: every step taken, in order, including drops.
+	pub fn track(&self) -> &[TrackStep] {
+		&self.track
+	}
+
+	/// The active assumptions at the end of the track, in the order they were
+	/// activated: every activation that has not been dropped.
+	pub fn stack(&self) -> Vec<StackEntry> {
+		self.active_steps(self.track.len())
+			.into_iter()
+			.map(|step| self.activation(step))
+			.collect()
+	}
+
+	/// The positions of the activations that are active after the first `at`
+	/// steps of the track, in ascending order.
+	pub fn active_steps(&self, at: usize) -> Vec<usize> {
+		let prefix = &self.track[..at];
+		let dropped: Vec<usize> = prefix
+			.iter()
+			.filter_map(|step| match step {
+				TrackStep::Drop { step } => Some(*step),
+				TrackStep::Activate(_) => None,
+			})
+			.collect();
+		prefix
+			.iter()
+			.enumerate()
+			.filter(|(i, step)| matches!(step, TrackStep::Activate(_)) && !dropped.contains(i))
+			.map(|(i, _)| i)
+			.collect()
+	}
+
+	/// The entry activated at track position `step`, which must be an
+	/// activation.
+	fn activation(&self, step: usize) -> StackEntry {
+		match self.track[step] {
+			TrackStep::Activate(entry) => entry,
+			TrackStep::Drop { .. } => panic!("track step {step} is not an activation"),
+		}
 	}
 
 	/// A mutable borrow of the persistent solver, for front-ends that need to
@@ -368,7 +430,17 @@ impl Session {
 		&mut self.solver
 	}
 
-	/// The facet report at the current stack depth.
+	/// The facet report after the first `at` steps of the track.
+	pub fn report_at(&self, at: usize) -> &FacetReport {
+		&self.reports[at]
+	}
+
+	/// The chain reports after the first `at` steps of the track.
+	pub fn chain_reports_at(&self, at: usize) -> &[ChainReport] {
+		&self.chain_reports[at]
+	}
+
+	/// The facet report at the end of the track.
 	pub fn current(&self) -> &FacetReport {
 		self.reports
 			.last()
@@ -389,12 +461,17 @@ impl Session {
 		(len >= 2).then(|| &self.reports[len - 2])
 	}
 
-	/// The base assumption literals for the current stack, mapping each entry
-	/// to the Boolean literal it pins.
+	/// The base assumption literals at the end of the track, mapping each
+	/// active entry to the Boolean literal it pins.
 	pub fn base(&self) -> Vec<View<bool>> {
-		self.stack
-			.iter()
-			.map(|&entry| self.literal(entry))
+		self.base_at(self.track.len())
+	}
+
+	/// The base assumption literals after the first `at` steps of the track.
+	pub fn base_at(&self, at: usize) -> Vec<View<bool>> {
+		self.active_steps(at)
+			.into_iter()
+			.map(|step| self.literal(self.activation(step)))
 			.collect()
 	}
 
@@ -420,12 +497,22 @@ impl Session {
 		self.chains.iter().position(|c| c.label == label)
 	}
 
-	/// Push a stack entry, recompute the facets (incrementally) and the chains
-	/// (from scratch), and cache both at the new depth. The caller must have
-	/// checked that `entry` keeps the model satisfiable.
-	fn push_entry(&mut self, entry: StackEntry) {
-		let parent = self.current().clone();
-		self.stack.push(entry);
+	/// Append a track step, recompute the facets (incrementally) and the chains
+	/// (from scratch), and cache both for the new track. The caller must have
+	/// checked that the step keeps the model satisfiable.
+	///
+	/// The incremental recomputation needs a parent report whose constraints
+	/// are a subset of the new ones. For an activation that is the current
+	/// report; for a drop it is the latest earlier point of the track whose
+	/// active steps are all still active (at worst the empty track).
+	fn push_step(&mut self, step: TrackStep) {
+		self.track.push(step);
+		let active = self.active_steps(self.track.len());
+		let parent_at = (0..self.track.len())
+			.rev()
+			.find(|&at| self.active_steps(at).iter().all(|s| active.contains(s)))
+			.expect("the empty track's active set is always a subset");
+		let parent = self.reports[parent_at].clone();
 		let base = self.base();
 		let candidates = &self.candidates;
 		let strategy = self.strategies.step;
@@ -466,7 +553,7 @@ impl Session {
 				self.candidates[index].label
 			));
 		}
-		self.push_entry(StackEntry::Facet { index, value });
+		self.push_step(TrackStep::Activate(StackEntry::Facet { index, value }));
 		Ok(())
 	}
 
@@ -499,31 +586,62 @@ impl Session {
 		} else {
 			q.lit(&mut self.solver, IntLitMeaning::GreaterEq(value))
 		};
-		self.push_entry(StackEntry::ChainBound {
+		self.push_step(TrackStep::Activate(StackEntry::ChainBound {
 			chain,
 			le,
 			threshold: value,
 			lit,
-		});
+		}));
 		Ok(())
 	}
 
-	/// Withdraw the most recent assertion, restoring the cached reports.
-	pub fn withdraw(&mut self) -> Result<(), String> {
-		if self.stack.is_empty() {
-			return Err("the assumption stack is already empty".to_owned());
+	/// Drop the activation at track position `step` from the active
+	/// assumptions, appending a `drop` step to the track and recomputing.
+	///
+	/// The activation must still be active. Dropping only removes a
+	/// constraint, so the remaining active steps stay satisfiable and every
+	/// one of them is still a facet at its position on the track.
+	pub fn drop_step(&mut self, step: usize) -> Result<(), String> {
+		if step >= self.track.len() {
+			return Err(format!("no step {step} on the track"));
 		}
-		let _ = self.stack.pop();
-		let _ = self.reports.pop();
-		let _ = self.chain_reports.pop();
+		if !matches!(self.track[step], TrackStep::Activate(_)) {
+			return Err(format!("step {step} is not an activation"));
+		}
+		if !self.active_steps(self.track.len()).contains(&step) {
+			return Err(format!("step {step} has already been dropped"));
+		}
+		self.push_step(TrackStep::Drop { step });
 		Ok(())
 	}
 
-	/// Clear the whole assumption stack back to the empty-stack reports.
+	/// Cut the track back to its first `len` steps, dropping all later steps
+	/// and restoring the cached reports. Costs no solving.
+	pub fn truncate(&mut self, len: usize) -> Result<(), String> {
+		if len > self.track.len() {
+			return Err(format!(
+				"the track has only {} steps, cannot keep {len}",
+				self.track.len()
+			));
+		}
+		self.track.truncate(len);
+		self.reports.truncate(len + 1);
+		self.chain_reports.truncate(len + 1);
+		Ok(())
+	}
+
+	/// Remove the last step of the track, restoring the cached reports.
+	pub fn withdraw(&mut self) -> Result<(), String> {
+		if self.track.is_empty() {
+			return Err("the track is already empty".to_owned());
+		}
+		self.truncate(self.track.len() - 1)
+	}
+
+	/// Clear the whole track back to the empty-track reports.
 	pub fn reset(&mut self) {
-		self.stack.clear();
-		self.reports.truncate(1);
-		self.chain_reports.truncate(1);
+		self.truncate(0)
+			.expect("truncating to the empty track always succeeds");
 	}
 
 	/// Partition the facets the most recent assertion removed by *why* each one
@@ -537,8 +655,17 @@ impl Session {
 	/// [`Class::Undetermined`] (an interrupted re-probe) — so it costs no extra
 	/// solving.
 	pub fn removal_breakdown(&self) -> Option<RemovalBreakdown> {
-		let parent = self.parent_report()?;
-		let current = self.current();
+		let last = self.track.len().checked_sub(1)?;
+		Some(self.step_changes(last))
+	}
+
+	/// What track step `step` changed: the facets it removed, grouped by why
+	/// each one left the set, and (for a drop) the facets it reopened. Read
+	/// from the cached reports before and after the step, so it costs no
+	/// solving.
+	pub fn step_changes(&self, step: usize) -> RemovalBreakdown {
+		let parent = &self.reports[step];
+		let current = &self.reports[step + 1];
 		let mut breakdown = RemovalBreakdown::default();
 		for &i in &parent.facets {
 			if current.facets.contains(&i) {
@@ -557,7 +684,13 @@ impl Session {
 				Class::Facet | Class::Undetermined => breakdown.undetermined.push(i),
 			}
 		}
-		Some(breakdown)
+		breakdown.reopened = current
+			.facets
+			.iter()
+			.copied()
+			.filter(|i| !parent.facets.contains(i))
+			.collect();
+		breakdown
 	}
 
 	/// Weigh facets in *both* polarities: for each target, how many facets
@@ -628,9 +761,146 @@ impl Session {
 	/// interrupted (under a terminate callback) — the returned status reflects
 	/// that. The solution is whatever the solver finds, not a canonical one.
 	pub fn solve_current(&mut self, on_sol: impl FnMut(Solution<'_>)) -> Status {
-		let base = self.base();
+		self.solve_at(self.track.len(), &[], on_sol)
+	}
+
+	/// Find a solution after the first `at` steps of the track, additionally
+	/// assuming the literals in `extra`, and hand it to `on_sol`.
+	///
+	/// `extra` is for exploring within a state without changing the track,
+	/// e.g. asking for an example solution on the other side of an open facet.
+	pub fn solve_at(
+		&mut self,
+		at: usize,
+		extra: &[View<bool>],
+		on_sol: impl FnMut(Solution<'_>),
+	) -> Status {
+		let mut assumptions = self.base_at(at);
+		assumptions.extend_from_slice(extra);
 		self.solver
-			.solve_assuming(base.iter().copied(), on_sol, |_| {})
+			.solve_assuming(assumptions.iter().copied(), on_sol, |_| {})
+	}
+
+	/// The literal for the bound `q <= value` (when `le`) or `q >= value` on
+	/// chain `chain`'s quantity, minted on demand. For use with
+	/// [`Session::solve_at`].
+	pub fn chain_bound_literal(&mut self, chain: usize, le: bool, value: IntVal) -> View<bool> {
+		let q = self.chains[chain].q;
+		if le {
+			q.lit(&mut self.solver, IntLitMeaning::Less(value + 1))
+		} else {
+			q.lit(&mut self.solver, IntLitMeaning::GreaterEq(value))
+		}
+	}
+
+	/// The largest number of active steps [`Session::redirections`] searches
+	/// over; its search is exponential in this number.
+	pub const MAX_REDIRECTION_STEPS: usize = 12;
+
+	/// The redirections `R(δ, f)` for the literal "candidate `index` is
+	/// `value`": the `⊆`-minimal sets of active steps (track positions, in
+	/// ascending order) whose dropping makes the literal satisfiable again,
+	/// smallest first.
+	///
+	/// Returns `[[]]` when the literal is already satisfiable (nothing needs
+	/// dropping), and no sets at all when the model rules it out whatever is
+	/// dropped. The search tries every subset of the active steps in order of
+	/// size, skipping supersets of sets already found, so it is limited to
+	/// [`Session::MAX_REDIRECTION_STEPS`] active steps.
+	pub fn redirections(&mut self, index: usize, value: bool) -> Result<Vec<Vec<usize>>, String> {
+		if index >= self.candidates.len() {
+			return Err(format!("no candidate with index {index}"));
+		}
+		let active = self.active_steps(self.track.len());
+		if active.len() > Self::MAX_REDIRECTION_STEPS {
+			return Err(format!(
+				"redirections are only searched for up to {} active steps",
+				Self::MAX_REDIRECTION_STEPS
+			));
+		}
+		let view = self.candidates[index].view;
+		let target = if value { view } else { !view };
+		let literals: Vec<View<bool>> = active
+			.iter()
+			.map(|&step| self.literal(self.activation(step)))
+			.collect();
+		let n = active.len();
+		// Subsets of the active steps as bit masks, smallest first.
+		let mut masks: Vec<u32> = (0..(1_u32 << n)).collect();
+		masks.sort_by_key(|m| m.count_ones());
+		let mut found: Vec<u32> = Vec::new();
+		for mask in masks {
+			if found.iter().any(|&f| f & !mask == 0) {
+				continue; // A superset of a minimal set found already.
+			}
+			let mut assumptions: Vec<View<bool>> = (0..n)
+				.filter(|i| mask & (1 << i) == 0)
+				.map(|i| literals[i])
+				.collect();
+			assumptions.push(target);
+			let status = self
+				.solver
+				.solve_assuming(assumptions.iter().copied(), |_| {}, |_| {});
+			if status == Status::Satisfied {
+				found.push(mask);
+			}
+		}
+		Ok(found
+			.into_iter()
+			.map(|mask| {
+				(0..n)
+					.filter(|i| mask & (1 << i) != 0)
+					.map(|i| active[i])
+					.collect()
+			})
+			.collect())
+	}
+
+	/// Take a redirection: drop each of the active steps in `drops` (track
+	/// positions) and then activate candidate `index` to `value`, i.e. extend
+	/// the track to `δ·drop(D)·f`.
+	///
+	/// The literal must be satisfiable once `drops` are dropped (as for every
+	/// set [`Session::redirections`] returns); this is checked before the track
+	/// is changed, so a failing call leaves the session untouched.
+	pub fn redirect(&mut self, drops: &[usize], index: usize, value: bool) -> Result<(), String> {
+		if index >= self.candidates.len() {
+			return Err(format!("no candidate with index {index}"));
+		}
+		let active = self.active_steps(self.track.len());
+		if let Some(step) = drops.iter().find(|s| !active.contains(s)) {
+			return Err(format!("step {step} is not an active step"));
+		}
+		let view = self.candidates[index].view;
+		let target = if value { view } else { !view };
+		let mut assumptions: Vec<View<bool>> = active
+			.iter()
+			.filter(|s| !drops.contains(s))
+			.map(|&step| self.literal(self.activation(step)))
+			.collect();
+		assumptions.push(target);
+		let status = self
+			.solver
+			.solve_assuming(assumptions.iter().copied(), |_| {}, |_| {});
+		if status != Status::Satisfied {
+			return Err(format!(
+				"{} = {value} is still impossible after dropping those steps",
+				self.candidates[index].label
+			));
+		}
+		let mut drops = drops.to_vec();
+		drops.sort_unstable();
+		drops.dedup();
+		for step in drops {
+			self.push_step(TrackStep::Drop { step });
+		}
+		if self.current().facets.contains(&index) {
+			self.assert(index, value)
+		} else {
+			// Dropping made the literal hold in every remaining solution, so
+			// activating it would change nothing.
+			Ok(())
+		}
 	}
 }
 
@@ -638,7 +908,7 @@ impl Session {
 mod tests {
 	use pindakaas::constraint::propositional_logic::Formula;
 
-	use super::{Session, StackEntry, Strategies};
+	use super::{Session, StackEntry, Strategies, TrackStep};
 	use crate::{
 		facet::{Candidate, Chain, Strategy, WeighMethod, Weight},
 		model::Model,
@@ -836,5 +1106,116 @@ mod tests {
 		let views = seen.unwrap();
 		assert!(views[0]);
 		assert_eq!(views.iter().filter(|&&v| v).count(), 1);
+	}
+
+	#[test]
+	fn dropping_an_earlier_step_reopens_facets_and_keeps_the_history() {
+		let mut session = exactly_one_session();
+		session.assert(1, false).unwrap(); // b false: a or c
+		session.assert(0, false).unwrap(); // a false: c is forced true
+		assert!(session.current().facets.is_empty());
+		// Drop the *first* step (b false), out of order.
+		session.drop_step(0).unwrap();
+		assert_eq!(
+			session.track(),
+			&[
+				TrackStep::Activate(StackEntry::Facet {
+					index: 1,
+					value: false
+				}),
+				TrackStep::Activate(StackEntry::Facet {
+					index: 0,
+					value: false
+				}),
+				TrackStep::Drop { step: 0 },
+			]
+		);
+		assert_eq!(
+			session.stack(),
+			vec![StackEntry::Facet {
+				index: 0,
+				value: false
+			}]
+		);
+		// Only a false remains: b and c are facets again.
+		assert_eq!(session.current().facets, vec![1, 2]);
+		assert_eq!(session.step_changes(2).reopened, vec![1, 2]);
+		// Earlier points of the track are unchanged.
+		assert_eq!(session.report_at(1).facets, vec![0, 2]);
+		assert_eq!(session.active_steps(2), vec![0, 1]);
+		assert_eq!(session.active_steps(3), vec![1]);
+		// A dropped step cannot be dropped again, and drops are not droppable.
+		assert!(
+			session
+				.drop_step(0)
+				.unwrap_err()
+				.contains("already been dropped")
+		);
+		assert!(
+			session
+				.drop_step(2)
+				.unwrap_err()
+				.contains("not an activation")
+		);
+	}
+
+	#[test]
+	fn dropping_a_chain_bound_restores_its_band() {
+		let mut session = exactly_one_session();
+		session.assert_chain("q", true, 1).unwrap();
+		session.assert(0, true).unwrap();
+		assert_eq!(session.current_chains()[0].band, Some((0, 0)));
+		session.drop_step(0).unwrap();
+		assert_eq!(session.current_chains()[0].band, Some((0, 2)));
+		assert!(session.current().facets.is_empty()); // a is still active
+	}
+
+	#[test]
+	fn truncate_drops_all_later_steps() {
+		let mut session = exactly_one_session();
+		session.assert(1, false).unwrap();
+		session.assert(0, false).unwrap();
+		session.drop_step(0).unwrap();
+		session.truncate(1).unwrap();
+		assert_eq!(session.track().len(), 1);
+		assert_eq!(session.current().facets, vec![0, 2]);
+		assert!(session.truncate(5).unwrap_err().contains("only 1 steps"));
+	}
+
+	#[test]
+	fn redirections_are_the_minimal_drop_sets() {
+		let mut session = exactly_one_session();
+		session.assert_chain("q", true, 1).unwrap(); // step 0, unrelated to b
+		session.assert(0, true).unwrap(); // step 1: a true, so b is impossible
+		assert!(!session.current().facets.contains(&1));
+		// Only dropping step 1 makes b possible; step 0 is irrelevant.
+		assert_eq!(session.redirections(1, true).unwrap(), vec![vec![1]]);
+		// A literal that is already possible needs no drop.
+		assert_eq!(
+			session.redirections(0, true).unwrap(),
+			vec![Vec::<usize>::new()]
+		);
+
+		// Taking the redirection extends the track to δ·drop(D)·f.
+		session.redirect(&[1], 1, true).unwrap();
+		assert_eq!(session.track().len(), 4);
+		assert_eq!(session.track()[2], TrackStep::Drop { step: 1 });
+		assert_eq!(
+			session.stack().last(),
+			Some(&StackEntry::Facet {
+				index: 1,
+				value: true
+			})
+		);
+		// A redirection that does not make the literal possible is refused
+		// before the track changes.
+		let len = session.track().len();
+		assert!(
+			session
+				.redirect(&[0], 0, true)
+				.unwrap_err()
+				.contains("still impossible")
+		);
+		assert_eq!(session.track().len(), len);
 	}
 }

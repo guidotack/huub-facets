@@ -13,8 +13,9 @@
 //! - [`huub_init`] takes a FlatZinc-JSON model, lowers it, and builds the
 //!   global session, returning its initial classification.
 //! - [`huub_command`] dispatches a JSON command (`list`, `weights`, `assert`,
-//!   `assertChain`, `withdraw`, `reset`, `solution`) against that session and
-//!   returns the result as JSON.
+//!   `assertChain`, `drop`, `truncate`, `withdraw`, `reset`, `solution`,
+//!   `redirections`, `redirect`) against that session and returns the result as
+//!   JSON.
 //! - [`huub_free`] releases a string returned by either of the above.
 //!
 //! Every returned string is a heap-allocated C string the caller must release
@@ -40,7 +41,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	facet::{Candidate, Chain, Class, Session, Weight},
+	facet::{Candidate, Chain, Class, RemovalBreakdown, Session, StackEntry, TrackStep, Weight},
 	model::deserialize::flatzinc::{FlatZincSolverMeta, FznIdent, HuubFlatZinc},
 	solver::{AnyView, Solution, Solver, Status, Valuation, Value},
 };
@@ -66,6 +67,23 @@ struct WasmSession {
 	/// Mapping from FlatZinc identifiers to solver views, used with `fzn` to
 	/// read a solution.
 	names: Names,
+	/// The example solution shown at each point of the track, once computed:
+	/// `witnesses[k]` belongs to the first `k` steps. Kept so that rolling back
+	/// to a point shows the same example as before.
+	witnesses: Vec<Option<Json>>,
+	/// Rotates which open facet the `another` solution request flips, so
+	/// repeated requests vary.
+	another: usize,
+}
+
+impl WasmSession {
+	/// Keep the example-solution cache in step with the track after it
+	/// changed: forget the examples of points that are no longer on it.
+	fn sync_witnesses(&mut self) {
+		let len = self.inner.track().len() + 1;
+		self.witnesses.truncate(len);
+		self.witnesses.resize(len, None);
+	}
 }
 
 thread_local! {
@@ -178,8 +196,10 @@ fn init(fzn_json: &str) -> Json {
 		inner: Session::new(solver, candidates, chains),
 		fzn,
 		names,
+		witnesses: vec![None],
+		another: 0,
 	};
-	let mut state = state_json(&wasm);
+	let mut state = state_json(&wasm, 0);
 	state["ok"] = json!(true);
 	SESSION.with(|cell| *cell.borrow_mut() = Some(wasm));
 	state
@@ -188,16 +208,28 @@ fn init(fzn_json: &str) -> Json {
 /// Dispatch a JSON command against the global session.
 ///
 /// Recognised commands (`{"cmd": …}` with the listed extra fields):
-/// - `list` — the current [`state`](state_json).
+/// - `list` with optional `"at": int` — the [`state`](state_json) after the
+///   first `at` steps of the track (default: the whole track).
 /// - `weights` with optional `"which": [index, …]` — both-polarity facet
 ///   weights, sorted most-restrictive first.
 /// - `assert` with `"index": int` and optional `"value": bool` (default `true`)
-///   — assert a facet; on success returns `{"ok", "removed", "state"}`.
+///   — activate a facet; on success returns `{"ok", "removed", "state"}`.
 /// - `assertChain` with `"label": string`, `"le": bool`, `"threshold": int` —
 ///   bound a chain's quantity; returns `{"ok", "removed", "state"}`.
-/// - `withdraw` / `reset` — pop the last assertion / clear the stack; returns
+/// - `drop` with `"step": int` — drop the activation at that track position;
+///   returns `{"ok", "removed", "state"}` (`removed.reopened` lists the facets
+///   it reopened).
+/// - `truncate` with `"length": int` — drop all steps after the first `length`;
+///   returns `{"ok", "state"}`.
+/// - `withdraw` / `reset` — remove the last step / clear the track; returns
 ///   `{"ok", "state"}`.
-/// - `solution` — a representative solution's output variables.
+/// - `solution` with optional `"at": int` and `"another": bool` — an example
+///   solution after the first `at` steps (the same one each time it is asked
+///   for, unless `another` asks for a different one).
+/// - `redirections` with `"index": int`, `"value": bool` — the minimal sets of
+///   active steps to drop so the literal becomes possible.
+/// - `redirect` with `"drops": [step, …]`, `"index": int`, `"value": bool` —
+///   drop those steps, then activate the literal; returns `{"ok", "state"}`.
 fn dispatch(cmd_json: &str) -> Json {
 	let cmd: Json = match serde_json::from_str(cmd_json) {
 		Ok(cmd) => cmd,
@@ -209,56 +241,149 @@ fn dispatch(cmd_json: &str) -> Json {
 		let Some(session) = guard.as_mut() else {
 			return json!({ "error": "no session; call init first" });
 		};
-		match name {
-			"list" => state_json(session),
-			"weights" => match parse_indices(&cmd) {
-				Ok(which) => weights_json(session, &which),
-				Err(err) => json!({ "error": err }),
-			},
-			"assert" => {
-				let Some(index) = cmd.get("index").and_then(Json::as_u64) else {
-					return json!({ "error": "assert requires an integer \"index\"" });
-				};
-				let value = cmd.get("value").and_then(Json::as_bool).unwrap_or(true);
-				match session.inner.assert(index as usize, value) {
-					Ok(()) => json!({
-						"ok": true,
-						"removed": removed_json(session),
-						"state": state_json(session),
-					}),
-					Err(err) => json!({ "error": err }),
-				}
-			}
-			"assertChain" => {
-				let label = cmd.get("label").and_then(Json::as_str);
-				let le = cmd.get("le").and_then(Json::as_bool);
-				let threshold = cmd.get("threshold").and_then(Json::as_i64);
-				let (Some(label), Some(le), Some(threshold)) = (label, le, threshold) else {
-					return json!({
-						"error": "assertChain requires \"label\" (string), \"le\" (bool), and \"threshold\" (int)"
-					});
-				};
-				match session.inner.assert_chain(label, le, threshold) {
-					Ok(()) => json!({
-						"ok": true,
-						"removed": removed_json(session),
-						"state": state_json(session),
-					}),
-					Err(err) => json!({ "error": err }),
-				}
-			}
-			"withdraw" => match session.inner.withdraw() {
-				Ok(()) => json!({ "ok": true, "state": state_json(session) }),
-				Err(err) => json!({ "error": err }),
-			},
-			"reset" => {
-				session.inner.reset();
-				json!({ "ok": true, "state": state_json(session) })
-			}
-			"solution" => solution_json(session),
-			other => json!({ "error": format!("unknown command \"{other}\"") }),
-		}
+		let result = run_command(session, name, &cmd);
+		session.sync_witnesses();
+		result
 	})
+}
+
+/// Run one command of [`dispatch`] against the session.
+fn run_command(session: &mut WasmSession, name: &str, cmd: &Json) -> Json {
+	let end = session.inner.track().len();
+	match name {
+		"list" => match parse_at(session, cmd) {
+			Ok(at) => state_json(session, at),
+			Err(err) => json!({ "error": err }),
+		},
+		"weights" => match parse_indices(cmd) {
+			Ok(which) => weights_json(session, &which),
+			Err(err) => json!({ "error": err }),
+		},
+		"assert" => {
+			let Some(index) = cmd.get("index").and_then(Json::as_u64) else {
+				return json!({ "error": "assert requires an integer \"index\"" });
+			};
+			let value = cmd.get("value").and_then(Json::as_bool).unwrap_or(true);
+			let result = session.inner.assert(index as usize, value);
+			step_result(session, result)
+		}
+		"assertChain" => {
+			let label = cmd.get("label").and_then(Json::as_str);
+			let le = cmd.get("le").and_then(Json::as_bool);
+			let threshold = cmd.get("threshold").and_then(Json::as_i64);
+			let (Some(label), Some(le), Some(threshold)) = (label, le, threshold) else {
+				return json!({
+					"error": "assertChain requires \"label\" (string), \"le\" (bool), and \"threshold\" (int)"
+				});
+			};
+			let result = session.inner.assert_chain(label, le, threshold);
+			step_result(session, result)
+		}
+		"drop" => {
+			let Some(step) = cmd.get("step").and_then(Json::as_u64) else {
+				return json!({ "error": "drop requires an integer \"step\"" });
+			};
+			let result = session.inner.drop_step(step as usize);
+			step_result(session, result)
+		}
+		"truncate" => {
+			let Some(length) = cmd.get("length").and_then(Json::as_u64) else {
+				return json!({ "error": "truncate requires an integer \"length\"" });
+			};
+			match session.inner.truncate(length as usize) {
+				Ok(()) => json!({ "ok": true, "state": state_json(session, length as usize) }),
+				Err(err) => json!({ "error": err }),
+			}
+		}
+		"withdraw" => match session.inner.withdraw() {
+			Ok(()) => json!({ "ok": true, "state": state_json(session, end - 1) }),
+			Err(err) => json!({ "error": err }),
+		},
+		"reset" => {
+			session.inner.reset();
+			json!({ "ok": true, "state": state_json(session, 0) })
+		}
+		"solution" => match parse_at(session, cmd) {
+			Ok(at) => {
+				let another = cmd.get("another").and_then(Json::as_bool).unwrap_or(false);
+				solution_json(session, at, another)
+			}
+			Err(err) => json!({ "error": err }),
+		},
+		"redirections" => match parse_literal(cmd) {
+			Ok((index, value)) => redirections_json(session, index, value),
+			Err(err) => json!({ "error": err }),
+		},
+		"redirect" => {
+			let (index, value) = match parse_literal(cmd) {
+				Ok(literal) => literal,
+				Err(err) => return json!({ "error": err }),
+			};
+			let drops: Option<Vec<usize>> = cmd
+				.get("drops")
+				.and_then(Json::as_array)
+				.and_then(|a| a.iter().map(|v| v.as_u64().map(|i| i as usize)).collect());
+			let Some(drops) = drops else {
+				return json!({ "error": "redirect requires \"drops\": an array of track steps" });
+			};
+			match session.inner.redirect(&drops, index, value) {
+				Ok(()) => {
+					let end = session.inner.track().len();
+					json!({ "ok": true, "state": state_json(session, end) })
+				}
+				Err(err) => json!({ "error": err }),
+			}
+		}
+		other => json!({ "error": format!("unknown command \"{other}\"") }),
+	}
+}
+
+/// The response to a step that extends the track: on success, what the step
+/// changed and the new state.
+fn step_result(session: &WasmSession, result: Result<(), String>) -> Json {
+	match result {
+		Ok(()) => {
+			let end = session.inner.track().len();
+			json!({
+				"ok": true,
+				"removed": changes_json(session, end - 1),
+				"state": state_json(session, end),
+			})
+		}
+		Err(err) => json!({ "error": err }),
+	}
+}
+
+/// Read the optional `"at"` track position of a command: the number of steps
+/// of the track it concerns, defaulting to the whole track.
+fn parse_at(session: &WasmSession, cmd: &Json) -> Result<usize, String> {
+	let len = session.inner.track().len();
+	match cmd.get("at") {
+		None | Some(Json::Null) => Ok(len),
+		Some(v) => {
+			let at =
+				v.as_u64()
+					.ok_or_else(|| "\"at\" must be a non-negative integer".to_owned())? as usize;
+			if at > len {
+				Err(format!("the track has only {len} steps"))
+			} else {
+				Ok(at)
+			}
+		}
+	}
+}
+
+/// Read the `"index"` and `"value"` of a command naming a candidate literal.
+fn parse_literal(cmd: &Json) -> Result<(usize, bool), String> {
+	let index = cmd
+		.get("index")
+		.and_then(Json::as_u64)
+		.ok_or_else(|| "an integer \"index\" is required".to_owned())?;
+	let value = cmd
+		.get("value")
+		.and_then(Json::as_bool)
+		.ok_or_else(|| "a Boolean \"value\" is required".to_owned())?;
+	Ok((index as usize, value))
 }
 
 /// Read an optional `"which": [index, …]` array of candidate indices from a
@@ -281,11 +406,13 @@ fn parse_indices(cmd: &Json) -> Result<Vec<usize>, String> {
 		.collect()
 }
 
-/// The current classification of the session, as a JSON object: the facets, the
-/// candidates forced or undetermined (with their class), and the chains' ranges
-/// and facet bands.
-fn state_json(session: &WasmSession) -> Json {
-	let report = session.inner.current();
+/// The classification after the first `at` steps of the track, as a JSON
+/// object: the facets, the candidates forced or undetermined (with their
+/// class), and the chains' ranges and facet bands. It also describes the whole
+/// track (`"track"`, see [`track_json`]), its `"length"`, and the point `"at"`
+/// the classification belongs to.
+fn state_json(session: &WasmSession, at: usize) -> Json {
+	let report = session.inner.report_at(at);
 	let candidates = session.inner.candidates();
 	let facets: Vec<Json> = report
 		.facets
@@ -309,7 +436,7 @@ fn state_json(session: &WasmSession) -> Json {
 		.iter()
 		.enumerate()
 		.map(|(c, def)| {
-			let report = &session.inner.current_chains()[c];
+			let report = &session.inner.chain_reports_at(at)[c];
 			json!({
 				"label": def.label,
 				"description": def.description,
@@ -332,29 +459,139 @@ fn state_json(session: &WasmSession) -> Json {
 		"facets": facets,
 		"forced": forced,
 		"chains": chains,
+		"at": at,
+		"length": session.inner.track().len(),
+		"track": track_json(session),
 	})
 }
 
-/// The facets the most recent assertion removed, grouped by why each one left
-/// the set. Empty groups for an empty stack.
-fn removed_json(session: &WasmSession) -> Json {
-	let candidates = session.inner.candidates();
+/// A candidate as JSON: its index, label and description.
+fn candidate_json(session: &WasmSession, index: usize) -> Json {
+	let c = &session.inner.candidates()[index];
+	json!({ "index": index, "label": c.label, "description": c.description })
+}
+
+/// An activation as JSON: a facet with its value, or a bound on a chain.
+fn entry_json(session: &WasmSession, entry: StackEntry) -> Json {
+	match entry {
+		StackEntry::Facet { index, value } => {
+			let mut e = candidate_json(session, index);
+			e["kind"] = json!("activate");
+			e["value"] = json!(value);
+			e
+		}
+		StackEntry::ChainBound {
+			chain,
+			le,
+			threshold,
+			..
+		} => {
+			let c = &session.inner.chains()[chain];
+			json!({
+				"kind": "bound",
+				"chain": c.label,
+				"description": c.description,
+				"le": le,
+				"threshold": threshold,
+			})
+		}
+	}
+}
+
+/// The whole track as JSON, one object per step in order. Every step has its
+/// position (`"step"`), its `"kind"` (`activate`, `bound` or `drop`) and what
+/// it changed (`"changes"`, see [`changes_json`]). An activation also says
+/// whether it is still `"active"` at the end of the track and, if not, which
+/// later step dropped it (`"droppedBy"`); a drop names the activation it
+/// dropped (`"target"`, the step) and describes it (`"of"`).
+fn track_json(session: &WasmSession) -> Json {
+	let track = session.inner.track();
+	let active = session.inner.active_steps(track.len());
+	let steps: Vec<Json> = track
+		.iter()
+		.enumerate()
+		.map(|(k, step)| {
+			let mut e = match *step {
+				TrackStep::Activate(entry) => {
+					let mut e = entry_json(session, entry);
+					e["active"] = json!(active.contains(&k));
+					e["droppedBy"] = json!(
+						track
+							.iter()
+							.position(|s| matches!(s, TrackStep::Drop { step } if *step == k))
+					);
+					e
+				}
+				TrackStep::Drop { step: target } => {
+					let TrackStep::Activate(entry) = track[target] else {
+						unreachable!("a drop always targets an activation")
+					};
+					json!({ "kind": "drop", "target": target, "of": entry_json(session, entry) })
+				}
+			};
+			e["step"] = json!(k);
+			e["changes"] = changes_json(session, k);
+			e
+		})
+		.collect();
+	Json::Array(steps)
+}
+
+/// What track step `step` changed, as JSON: the facets it removed, grouped by
+/// why each one left the set, and the facets it reopened (only a drop can).
+fn changes_json(session: &WasmSession, step: usize) -> Json {
 	let group = |indices: &[usize]| -> Vec<Json> {
 		indices
 			.iter()
-			.map(|&i| {
-					json!({ "index": i, "label": candidates[i].label, "description": candidates[i].description })
-				})
+			.map(|&i| candidate_json(session, i))
 			.collect()
 	};
-	match session.inner.removal_breakdown() {
-		Some(breakdown) => json!({
-			"cautious": group(&breakdown.cautious),
-			"nonBrave": group(&breakdown.non_brave),
-			"undetermined": group(&breakdown.undetermined),
-		}),
-		None => json!({ "cautious": [], "nonBrave": [], "undetermined": [] }),
-	}
+	let RemovalBreakdown {
+		cautious,
+		non_brave,
+		undetermined,
+		reopened,
+	} = session.inner.step_changes(step);
+	json!({
+		"cautious": group(&cautious),
+		"nonBrave": group(&non_brave),
+		"undetermined": group(&undetermined),
+		"reopened": group(&reopened),
+	})
+}
+
+/// The redirections for a literal, as JSON: `"options"` lists each minimal set
+/// of active steps to drop (their positions in `"drops"`, and the activations
+/// as `"steps"`). `"possible"` is true when nothing needs dropping, and
+/// `"impossible"` when the model rules the literal out whatever is dropped.
+fn redirections_json(session: &mut WasmSession, index: usize, value: bool) -> Json {
+	let sets = match session.inner.redirections(index, value) {
+		Ok(sets) => sets,
+		Err(err) => return json!({ "error": err }),
+	};
+	let track = session.inner.track();
+	let options: Vec<Json> = sets
+		.iter()
+		.map(|drops| {
+			let steps: Vec<Json> = drops
+				.iter()
+				.map(|&k| {
+					let TrackStep::Activate(entry) = track[k] else {
+						unreachable!("only activations are dropped")
+					};
+					let mut e = entry_json(session, entry);
+					e["step"] = json!(k);
+					e
+				})
+				.collect();
+			json!({ "drops": drops, "steps": steps })
+		})
+		.collect();
+	json!({
+		"options": options,
+		"possible": sets.len() == 1 && sets[0].is_empty(),
+		"impossible": sets.is_empty(),
+	})
 }
 
 /// Weigh the facets in `which` (or every current facet when empty) in both
@@ -395,15 +632,93 @@ fn weights_json(session: &mut WasmSession, which: &[usize]) -> Json {
 	json!({ "facets": facets })
 }
 
-/// A representative solution under the current assumptions: an object mapping
-/// each output variable or array to its value(s). Returns `{"feasible": false}`
-/// when unsatisfiable or `{"error": …}` when interrupted.
+/// The example solution after the first `at` steps of the track.
+///
+/// The example is cached per point of the track, so asking again (e.g. after
+/// rolling back) returns the same one. With `another`, a different example is
+/// found instead and replaces the cached one: it differs in the value of an
+/// open facet (or, if there is none, of a chain quantity), flipping a different
+/// one on each request. If no example differs in any of them, the cached one is
+/// returned with `"noOther": true`.
+fn solution_json(session: &mut WasmSession, at: usize, another: bool) -> Json {
+	let cached = session.witnesses.get(at).cloned().flatten();
+	if !another {
+		if let Some(cached) = cached {
+			return cached;
+		}
+		let witness = solve_witness(session, at, &[]);
+		if witness["feasible"] == json!(true) {
+			session.witnesses[at] = Some(witness.clone());
+		}
+		return witness;
+	}
+	let shown = match cached {
+		Some(shown) => shown,
+		None => solve_witness(session, at, &[]),
+	};
+	let Some(flip) = different_example_literal(session, at, &shown) else {
+		let mut same = shown;
+		same["noOther"] = json!(true);
+		return same;
+	};
+	let witness = solve_witness(session, at, &[flip]);
+	if witness["feasible"] == json!(true) {
+		session.witnesses[at] = Some(witness.clone());
+		witness
+	} else {
+		let mut same = shown;
+		same["noOther"] = json!(true);
+		same
+	}
+}
+
+/// A literal that rules out the example `shown` after `at` steps while keeping
+/// the state: the opposite value of one open facet, rotating through them on
+/// each request, or failing that a bound moving one chain quantity away from
+/// its value. `None` if the state has neither.
+fn different_example_literal(
+	session: &mut WasmSession,
+	at: usize,
+	shown: &Json,
+) -> Option<huub::solver::View<bool>> {
+	let facets = session.inner.report_at(at).facets.clone();
+	if !facets.is_empty() {
+		let index = facets[session.another % facets.len()];
+		session.another += 1;
+		let value = shown["facetValues"][index].as_bool()?;
+		let view = session.inner.candidates()[index].view;
+		return Some(if value { !view } else { view });
+	}
+	let chains: Vec<Option<(i64, i64)>> = session
+		.inner
+		.chain_reports_at(at)
+		.iter()
+		.map(|r| if r.band.is_some() { r.range } else { None })
+		.collect();
+	for (c, range) in chains.into_iter().enumerate() {
+		let (Some((lo, hi)), Some(value)) = (range, shown["chainValues"][c].as_i64()) else {
+			continue;
+		};
+		if value > lo {
+			return Some(session.inner.chain_bound_literal(c, true, value - 1));
+		}
+		if value < hi {
+			return Some(session.inner.chain_bound_literal(c, false, value + 1));
+		}
+	}
+	None
+}
+
+/// Solve for an example solution after the first `at` steps of the track,
+/// additionally assuming `extra`, as JSON: an object mapping each output
+/// variable or array to its value(s). Returns `{"feasible": false}` when
+/// unsatisfiable or `{"error": …}` when interrupted.
 ///
 /// Alongside the outputs, `"facetValues"` gives the value of every candidate in
 /// the solution (in candidate order) and `"chainValues"` the value of every
 /// chain's quantity (in chain order), so a front-end can show which way the
 /// solution resolves each open facet.
-fn solution_json(session: &mut WasmSession) -> Json {
+fn solve_witness(session: &mut WasmSession, at: usize, extra: &[huub::solver::View<bool>]) -> Json {
 	// Copy the views to evaluate out of the session, so the solution callback
 	// can read them while the solver is borrowed mutably for the solve.
 	let candidate_views: Vec<_> = session.inner.candidates().iter().map(|c| c.view).collect();
@@ -420,7 +735,7 @@ fn solution_json(session: &mut WasmSession) -> Json {
 	// it to MiniZinc's `solns2out` (`--ozn-file`) to render the model's output
 	// items and `ide/vis.mzn` visualisations. Mirrors huub-cli's `SolutionWrap`.
 	let mut fzn_text = String::new();
-	let status = session.inner.solve_current(|sol| {
+	let status = session.inner.solve_at(at, extra, |sol| {
 		facet_values = candidate_views.iter().map(|v| v.val(sol)).collect();
 		chain_values = chain_views.iter().map(|q| q.val(sol)).collect();
 		for named in &fzn.output {
@@ -747,6 +1062,87 @@ mod tests {
 				"{chain} {v}"
 			);
 		}
+	}
+
+	/// The index of the candidate with this label in a state.
+	fn index_of(state: &Json, label: &str) -> u64 {
+		state["facets"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.chain(state["forced"].as_array().unwrap())
+			.find(|e| e["label"] == label)
+			.unwrap()["index"]
+			.as_u64()
+			.unwrap()
+	}
+
+	#[test]
+	fn dropping_an_earlier_step_appends_to_the_track() {
+		let _ = init_vrp();
+		let first = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		let next = first["state"]["facets"][0]["index"].as_u64().unwrap();
+		let _ = dispatch(&format!(
+			r#"{{"cmd":"assert","index":{next},"value":true}}"#
+		));
+		let dropped = dispatch(r#"{"cmd":"drop","step":0}"#);
+		assert_eq!(dropped["ok"], json!(true), "{dropped}");
+		let track = dropped["state"]["track"].as_array().unwrap();
+		assert_eq!(track.len(), 3);
+		assert_eq!(track[0]["active"], json!(false));
+		assert_eq!(track[0]["droppedBy"], json!(2));
+		assert_eq!(track[1]["active"], json!(true));
+		assert_eq!(track[2]["kind"], json!("drop"));
+		assert_eq!(track[2]["target"], json!(0));
+		assert_eq!(track[2]["of"]["label"], json!("same_36"));
+		assert!(!labels(&track[2]["changes"]["reopened"]).is_empty());
+		// The earlier points of the track can still be inspected.
+		let at1 = dispatch(r#"{"cmd":"list","at":1}"#);
+		assert_eq!(at1["facets"], first["state"]["facets"]);
+		assert_eq!(at1["at"], json!(1));
+		assert_eq!(at1["length"], json!(3));
+		// Truncating drops all later steps.
+		let truncated = dispatch(r#"{"cmd":"truncate","length":1}"#);
+		assert_eq!(truncated["state"]["length"], json!(1));
+		assert_eq!(truncated["state"]["facets"], first["state"]["facets"]);
+	}
+
+	#[test]
+	fn redirection_drops_the_blocking_step() {
+		let _ = init_vrp();
+		let first = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		// same_36 forced cross_16 true; wanting it false needs a redirection.
+		let cross = index_of(&first["state"], "cross_16");
+		let options = dispatch(&format!(
+			r#"{{"cmd":"redirections","index":{cross},"value":false}}"#
+		));
+		assert_eq!(options["impossible"], json!(false), "{options}");
+		assert_eq!(options["options"][0]["drops"], json!([0]));
+		assert_eq!(options["options"][0]["steps"][0]["label"], json!("same_36"));
+		let result = dispatch(&format!(
+			r#"{{"cmd":"redirect","drops":[0],"index":{cross},"value":false}}"#
+		));
+		assert_eq!(result["ok"], json!(true), "{result}");
+		let track = result["state"]["track"].as_array().unwrap();
+		assert_eq!(track.len(), 3);
+		assert_eq!(track[1]["kind"], json!("drop"));
+		assert_eq!(track[2]["label"], json!("cross_16"));
+		assert_eq!(track[2]["value"], json!(false));
+	}
+
+	#[test]
+	fn example_solutions_are_cached_per_point_and_can_be_varied() {
+		let _ = init_vrp();
+		let initial = dispatch(r#"{"cmd":"solution"}"#);
+		assert_eq!(dispatch(r#"{"cmd":"solution"}"#), initial);
+		let other = dispatch(r#"{"cmd":"solution","another":true}"#);
+		assert_eq!(other["feasible"], json!(true), "{other}");
+		assert_ne!(other["facetValues"], initial["facetValues"]);
+		// The new example replaces the cached one at this point.
+		assert_eq!(dispatch(r#"{"cmd":"solution"}"#), other);
+		// After a step, the empty track's example is still the one shown there.
+		let _ = dispatch(r#"{"cmd":"assert","index":2,"value":true}"#);
+		assert_eq!(dispatch(r#"{"cmd":"solution","at":0}"#), other);
 	}
 
 	#[test]
